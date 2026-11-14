@@ -360,7 +360,8 @@ async function handleApi(req, res, url) {
       only,
       searchParams.get('scope') === 'wrong' ? 'wrong' : 'all',
       searchParams.get('since') || '',
-      searchParams.get('wrongDeck') || ''
+      searchParams.get('wrongDeck') || '',
+      Number(searchParams.get('word')) || 0
     );
     if (!quiz) return json(res, 404, { error: 'not enough words' });
     return json(res, 200, quiz);

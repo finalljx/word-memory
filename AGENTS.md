@@ -53,6 +53,7 @@ data/words.db 运行时数据库（.gitignore）
 - **错词本**：全词库共享，`wrong_count > 0 || last_result = 0`
 - **全对闯关**：一轮错词进下一轮，直到某轮零错
 - **自测**：`choice / spell / cloze` 三种题型，一轮内用 `exclude` 去重，全部过完给成绩单
+- **切题型不换词**：前端 `retypeQuiz()` 带上 `word=<id>`，服务端 `makeQuiz(..., preferId)` 命中就出这个词（不受 `exclude` 影响）；未作答时原地替换历史，已作答时追加一题
 - **学习队列**：`GET /api/queue` 按 `box asc, due_at asc` 取到期词
 - **模式**：全局 `S.mode = all | wrong`，学习与自测共用；`wrong` 时学习队列是筛选后的错词，自测传 `scope=wrong` + `since` / `wrongDeck`
 
@@ -100,7 +101,7 @@ data/words.db 运行时数据库（.gitignore）
 ```
 GET  /api/state?deck=       GET  /api/queue?deck=&exclude=
 GET  /api/overview          GET  /api/stats?deck=
-POST /api/review            GET  /api/quiz?deck=&type=choice|spell|cloze&exclude=&only=
+POST /api/review            GET  /api/quiz?deck=&type=choice|spell|cloze&exclude=&only=&word=
 POST /api/quiz/answer       GET  /api/wrong
 POST /api/words             PUT/DELETE /api/words/:id
 POST /api/words/:id/enrich  POST /api/words/:id/reset

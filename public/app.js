@@ -443,15 +443,7 @@ async function loadQuiz() {
   S.answered = false;
   S.spellHint = false;
   try {
-    const params = new URLSearchParams({ deck: S.deckId, type: S.quizType, scope: S.mode });
-    if (S.mode === 'wrong') {
-      const since = wrongSince();
-      if (since) params.set('since', since);
-      if (S.wrongFilterDeck !== 'all') params.set('wrongDeck', S.wrongFilterDeck);
-    }
-    if (S.quizSeen.size) params.set('exclude', [...S.quizSeen].join(','));
-    if (S.quizOnly.length) params.set('only', S.quizOnly.join(','));
-    const data = await api(`/api/quiz?${params.toString()}`);
+    const data = await api(`/api/quiz?${quizParams().toString()}`);
     if (data.done) {
       S.quiz = null;
       renderQuizDone();
@@ -469,6 +461,53 @@ async function loadQuiz() {
   } catch (err) {
     console.error(err);
     toast('出题失败');
+  }
+}
+
+function quizParams(extra = {}) {
+  const params = new URLSearchParams({ deck: S.deckId, type: S.quizType, scope: S.mode });
+  if (S.mode === 'wrong') {
+    const since = wrongSince();
+    if (since) params.set('since', since);
+    if (S.wrongFilterDeck !== 'all') params.set('wrongDeck', S.wrongFilterDeck);
+  }
+  if (S.quizSeen.size) params.set('exclude', [...S.quizSeen].join(','));
+  if (S.quizOnly.length) params.set('only', S.quizOnly.join(','));
+  for (const [key, value] of Object.entries(extra)) {
+    if (value) params.set(key, String(value));
+  }
+  return params;
+}
+
+// 切换题型：还是这道题、还是这个词，只换一种考法
+async function retypeQuiz(wordId) {
+  const replaceCurrent = !!S.quiz && !S.answered;
+  S.answered = false;
+  S.spellHint = false;
+  try {
+    const data = await api(`/api/quiz?${quizParams({ word: wordId }).toString()}`);
+    if (!data || data.done) {
+      loadQuiz();
+      return;
+    }
+    S.quiz = data;
+    S.quizTotal = data.total || S.quizTotal;
+    S.quizSeen.add(data.wordId);
+    const entry = { quiz: data, answered: false, correct: null, result: null, userAnswer: '' };
+    if (replaceCurrent && S.quizPos >= 0) {
+      // 还没作答：同一道题原地换个问法，不额外算一题
+      S.quizHistory[S.quizPos] = entry;
+    } else {
+      S.quizHistory.push(entry);
+      S.quizPos = S.quizHistory.length - 1;
+    }
+    S.quizReview = false;
+    S.quizDone = false;
+    renderQuizScore();
+    renderQuiz();
+  } catch (err) {
+    console.error(err);
+    toast('换题型失败');
   }
 }
 
@@ -1100,10 +1139,13 @@ $('#quiz-prev').addEventListener('click', () => quizGoTo(S.quizPos - 1));
 
 $('#quiz-type').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-type]');
-  if (!btn) return;
+  if (!btn || btn.classList.contains('active')) return;
   S.quizType = btn.dataset.type;
   $$('#quiz-type button').forEach((b) => b.classList.toggle('active', b === btn));
-  startQuizRound();
+  // 手上有题就沿用这个词，换个考法；一轮做完或还没出过题才重开
+  const keep = S.quiz && !S.quizDone ? S.quiz.wordId : 0;
+  if (keep) retypeQuiz(keep);
+  else startQuizRound();
 });
 
 $('#reset').addEventListener('click', async () => {

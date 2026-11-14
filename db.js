@@ -771,7 +771,8 @@ export function makeQuiz(
   only = [],
   range = 'all',
   since = '',
-  wrongDeck = ''
+  wrongDeck = '',
+  preferId = 0
 ) {
   const nowIso = new Date().toISOString();
   let all;
@@ -796,12 +797,14 @@ export function makeQuiz(
       (w) => w.example && new RegExp(escapeRe(w.word), 'i').test(w.example)
     );
     const remaining = eligible.filter((w) => !exclude.includes(w.id));
+    // 换题型时指定「还是这个词」：命中就用它，不必受去重限制
+    const preferred = preferId ? eligible.find((w) => w.id === preferId) : null;
     if (!eligible.length) {
       type = 'spell';
-    } else if (!remaining.length) {
+    } else if (!remaining.length && !preferred) {
       return { done: true, total: eligible.length };
     } else {
-      const pick = pickOne(remaining, nowIso);
+      const pick = preferred || pickOne(remaining, nowIso);
       const sentence = pick.example.replace(new RegExp(escapeRe(pick.word), 'i'), '_____');
       return {
         type: 'cloze',
@@ -817,10 +820,11 @@ export function makeQuiz(
   }
 
   const remaining = scope.filter((w) => !exclude.includes(w.id));
-  if (!remaining.length) {
+  const preferred = preferId ? scope.find((w) => w.id === preferId) : null;
+  if (!remaining.length && !preferred) {
     return { done: true, total: scope.length };
   }
-  const pick = pickOne(remaining, nowIso);
+  const pick = preferred || pickOne(remaining, nowIso);
 
   if (type === 'spell') {
     return {
