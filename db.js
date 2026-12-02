@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS words (
   extracts TEXT NOT NULL DEFAULT '[]',
   synonyms TEXT,
   antonyms TEXT,
+  image TEXT NOT NULL DEFAULT '',
   sort INTEGER NOT NULL DEFAULT 0,
   UNIQUE(deck_id, word)
 );
@@ -139,6 +140,7 @@ export function getDb() {
   migrate(db);
   migrateDeckColumns(db);
   migrateWordUniqueness(db);
+  migrateWordImage(db);
   seed(db);
   return db;
 }
@@ -154,6 +156,14 @@ function migrateDeckColumns(db) {
   const cols = db.prepare('PRAGMA table_info(decks)').all().map((c) => c.name);
   if (!cols.includes('last_opened_at')) {
     db.exec('ALTER TABLE decks ADD COLUMN last_opened_at TEXT');
+  }
+}
+
+// 单词配图：存 data:image/svg+xml;base64,…，老库平滑加列
+function migrateWordImage(db) {
+  const cols = db.prepare('PRAGMA table_info(words)').all().map((c) => c.name);
+  if (!cols.includes('image')) {
+    db.exec("ALTER TABLE words ADD COLUMN image TEXT NOT NULL DEFAULT ''");
   }
 }
 
@@ -283,6 +293,7 @@ export function toCard(r) {
     extracts: parseJson(r.extracts, []),
     synonyms: r.synonyms,
     antonyms: r.antonyms,
+    image: r.image || '',
     deckId: r.deck_id,
     progress: {
       box: r.box ?? 0,
@@ -499,15 +510,35 @@ const WORD_FIELDS = {
   example: 'example',
   synonyms: 'synonyms',
   antonyms: 'antonyms',
+  image: 'image',
 };
 
 function fail(message, code) {
   return Object.assign(new Error(message), { code });
 }
 
+const IMAGE_DATA_URI = /^data:image\/svg\+xml;base64,[A-Za-z0-9+/]+={0,2}$/;
+const IMAGE_MAX_LEN = 120 * 1024;
+
+/** 配图只收服务端生成的 SVG data URI，挡掉任意字符串和超大内容 */
+function normImage(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return '';
+  if (s.length > IMAGE_MAX_LEN) throw fail('配图太大，请重新生成', 'INVALID');
+  if (!IMAGE_DATA_URI.test(s)) throw fail('配图格式不支持', 'INVALID');
+  const svg = Buffer.from(s.slice(s.indexOf(',') + 1), 'base64').toString('utf8');
+  if (!/^\s*<svg\b/i.test(svg)) throw fail('配图格式不支持', 'INVALID');
+  if (/<\s*(script|foreignobject|iframe|object|embed|image|use)\b|\son[a-z]+\s*=|javascript:/i.test(svg)) {
+    throw fail('配图内容不安全', 'INVALID');
+  }
+  return s;
+}
+
 function normWord(input) {
   const w = {};
-  for (const key of Object.keys(WORD_FIELDS)) w[key] = String(input?.[key] ?? '').trim();
+  for (const key of Object.keys(WORD_FIELDS)) {
+    w[key] = key === 'image' ? normImage(input?.image) : String(input?.[key] ?? '').trim();
+  }
   w.chunks = Array.isArray(input?.chunks)
     ? input.chunks.map((c) => String(c).trim()).filter(Boolean)
     : [];
@@ -534,8 +565,8 @@ export function createWord(db, deckId, data, opts = {}) {
   const r = db
     .prepare(
       `INSERT INTO words
-        (deck_id, word, ipa, pos, cn, en_def, syllables, chunks, hook, alt_hook, family, example, extracts, synonyms, antonyms, sort)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (deck_id, word, ipa, pos, cn, en_def, syllables, chunks, hook, alt_hook, family, example, extracts, synonyms, antonyms, image, sort)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       deckId,
@@ -553,6 +584,7 @@ export function createWord(db, deckId, data, opts = {}) {
       JSON.stringify(w.extracts),
       w.synonyms,
       w.antonyms,
+      w.image,
       maxSort + 1
     );
 
@@ -569,7 +601,7 @@ export function updateWord(db, id, data) {
   for (const [key, col] of Object.entries(WORD_FIELDS)) {
     if (key in (data || {})) {
       sets.push(`${col} = ?`);
-      vals.push(String(data[key] ?? '').trim());
+      vals.push(key === 'image' ? normImage(data[key]) : String(data[key] ?? '').trim());
     }
   }
   if ('chunks' in (data || {})) {
@@ -670,6 +702,7 @@ export function importWords(db, deckId, payload, opts = {}) {
       }
       if (Array.isArray(item.chunks) && item.chunks.length) patch.chunks = item.chunks;
       if (Array.isArray(item.extracts) && item.extracts.length) patch.extracts = item.extracts;
+      if (item.image) patch.image = item.image;
       try {
         updateWord(db, existing.id, patch);
         result.updated++;
@@ -813,6 +846,7 @@ export function makeQuiz(
         cn: pick.cn,
         ipa: pick.ipa,
         pos: pick.pos,
+        image: pick.image || '',
         total: eligible.length,
         remaining: remaining.length,
       };
@@ -836,6 +870,7 @@ export function makeQuiz(
       syllables: pick.syllables,
       pos: pick.pos,
       answer: pick.word,
+      image: pick.image || '',
       total: scope.length,
       remaining: remaining.length,
     };
@@ -857,6 +892,7 @@ export function makeQuiz(
     prompt: promptType === 'word' ? pick.word : pick.enDef,
     ipa: promptType === 'word' ? pick.ipa : '',
     pos: promptType === 'word' ? pick.pos : '',
+    image: pick.image || '',
     options,
     total: scope.length,
     remaining: remaining.length,
@@ -884,6 +920,7 @@ export function answerQuiz(db, wordId, type, answer) {
     ipa: w.ipa,
     example: w.example,
     hook: w.hook,
+    image: w.image || '',
     progress,
   };
 }

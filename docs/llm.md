@@ -8,8 +8,9 @@
 
 | 功能 | 入口 | 服务端路由 | 实现函数 |
 |---|---|---|---|
-| 补全单词卡字段 | 管理页「AI 补齐」/ 批量录入后自动补 | `POST /api/words/:id/enrich` | `enrichWord()` |
+| 补全单词卡字段 + 缺图 | 管理页「AI 补齐」/ 批量录入后自动补 | `POST /api/words/:id/enrich` | `enrichWord()` + `generateWordImage()` |
 | 新增单词前预填表单 | 弹窗里「AI 补齐」 | `POST /api/ai/fill` | `enrichWord()` |
+| 生成单词配图 | 编辑弹窗「AI 配图」/ 管理页批量 | `POST /api/words/:id/image`、`POST /api/ai/image` | `generateWordImage()` |
 | 生成情节故事 | 进度页「AI 串联」 | `POST /api/decks/:id/story` | `generateStory()` |
 | 连通性检查 | 管理页「测试连接」 | `POST /api/ai/test` | `testConnection()` |
 | 状态展示 | 管理页顶部 | `GET /api/ai/status` | `loadAiConfig()` |
@@ -55,7 +56,7 @@ Authorization: Bearer <key>
 - `clamp()` / `toStringArray()` 对输出做长度截断和类型收敛，模型乱写不会污染数据库
 - 超时抛 `DeepSeek 接口超时`；状态码映射见第 8 节
 
-## 4. 三个能力
+## 4. 四个能力
 
 ### 4.1 `enrichWord(cfg, word, known, missing)` → 字段对象
 
@@ -74,6 +75,8 @@ Authorization: Bearer <key>
 
 调用方（`server.js`）**只把原本为空的字段写回**，用户手写的内容永远不会被覆盖。
 
+`POST /api/words/:id/enrich` 还会检查 `words.image`：文字补齐后（或文字本来就齐）如果还没配图，会再调一次 `generateWordImage()`。配图失败不会丢掉文字补齐结果，响应里用 `imageError` 告诉前端；已有配图不会被覆盖。
+
 ### 4.2 `generateStory(cfg, deckTitle, words)` → `{ story, scene }`
 
 输入是词库里全部单词（`word` + `cn`），输出一段 150–250 字的中文故事 + 一句画面描述。服务端会检查每个词是否真的出现在故事里，没出现的放进 `missing` 返回给前端提示。
@@ -82,9 +85,31 @@ Authorization: Bearer <key>
 
 走 `GET /models`，不消耗 token，用来验证 key 是否有效。
 
+### 4.4 `generateWordImage(cfg, word, info)` → `{ svg }`
+
+`info = { cn, enDef, chunks, example, hook }`。DeepSeek 的 chat 接口没有文生图能力，所以这里让模型**画一幅 SVG 插画**。
+
+提示词的核心目标是「看到图就想起这个词」，不是画一张通用可爱图：
+
+- **优先画例句场景**：如 salty + "The chips are too salty." → 薯条 + 盐罐；boring + "This film is boring. I want to sleep." → 电影院 + 睡着的人
+- 名词画实物、动词画动作、形容词画最能体现它的物体/场景
+- 例句、词块优先于记忆钩子；钩子只帮助理解词义
+- 不默认画表情或 emoji；禁止漂浮的头、只有脸的小人
+- 画面不要文字、字母、数字，不要无关装饰
+
+返回内容经过 `sanitizeSvg()`：
+
+- 只截取 `<svg>…</svg>` 本身，限制 32KB
+- 挡掉 `<script>`、`<foreignObject>`、`<image>`、`<use>`、事件属性（`onload=` 等）、外部 `href`、`url(http…)` 和 `javascript:`
+- 缺 `xmlns` 时补上
+
+服务端再把 SVG 转成 `data:image/svg+xml;base64,…` 存进 `words.image`。前端用 `<img>` 显示，SVG 里的脚本不会执行。
+
+配图不混进 `enrichWord` 本身（它只补文字字段）；`POST /api/words/:id/enrich` 在文字补齐后按需追加一次 `generateWordImage()`，只补缺图。编辑弹窗的「AI 补齐」也会先补文字、再为缺图生成预览。此外仍可点「AI 配图 / 重新生成」单独控制。
+
 ## 5. 提示词
 
-两段 system prompt 都写死在 `llm.js` 顶部：`SYSTEM_PROMPT`（单词卡）和 `STORY_SYSTEM`（故事）。
+三段 system prompt 都写死在 `llm.js` 顶部：`SYSTEM_PROMPT`（单词卡）、`STORY_SYSTEM`（故事）和 `IMAGE_SYSTEM`（配图）。
 
 单词卡的硬规矩（改提示词时别删）：
 
@@ -98,7 +123,7 @@ Authorization: Bearer <key>
 
 故事的规矩：英文词原样嵌在中文句子里、每个词至少一次、有画面、不写空话。
 
-> 提示词改动后，建议用 `generateStory` / `enrichWord` 各跑一个真实单词验证，别只看代码。
+> 提示词改动后，建议用 `generateStory` / `enrichWord` / `generateWordImage` 各跑一个真实单词验证，别只看代码。
 
 ## 6. 路由契约
 
@@ -107,20 +132,27 @@ Authorization: Bearer <key>
 | GET | `/api/ai/status` | — | `{ enabled, model, baseUrl, hint }` | — |
 | POST | `/api/ai/test` | — | `{ ok: true }` | 400 未配置 / 502 连接失败 |
 | POST | `/api/ai/fill` | `{ word, cn?, pos? }` | `{ fields }`（**不落库**） | 400 / 502 |
-| POST | `/api/words/:id/enrich` | — | `{ word, filled: [], stats }` | 400 / 404 / 502 |
+| POST | `/api/ai/image` | `{ word, cn?, enDef?, chunks?, example?, hook? }` | `{ image }`（**不落库**，给弹窗预览） | 400 / 502 |
+| POST | `/api/words/:id/image` | — | `{ word, image }`（生成并写入 `words.image`） | 400 / 404 / 502 |
+| DELETE | `/api/words/:id/image` | — | `{ word }`（只清配图） | 404 |
+| POST | `/api/words/:id/enrich` | — | `{ word, filled, imageGenerated, imageError, stats }` | 400 / 404 / 502 |
 | POST | `/api/decks/:id/story` | — | `{ story, scene, missing: [] }` | 400 / 404 / 502 |
 
-`/api/ai/fill` 是唯一的「只读」AI 路由：不写数据库，专门给前端填表单用，方便用户保存前修改。
+`/api/ai/fill` 和 `/api/ai/image` 是「只读」AI 路由：不写数据库，专门给前端预览/填表单用，方便用户保存前修改。
 
 ## 7. 前端调用流程
 
-**单条补全**：弹窗 →「AI 补齐」→ `POST /api/ai/fill` → 把空输入框填上 → 用户改完再保存。
+**单条补全**：弹窗 →「AI 补齐」→ `POST /api/ai/fill` → 把空输入框填上 → 如果弹窗里还没有图，再 `POST /api/ai/image` 生成预览 → 用户改完再保存。已有图不覆盖。
 
-**保存即补全**：只填英文保存 → 创建成功 → `POST /api/words/:id/enrich`。
+**保存即补全**：只填英文保存 → 创建成功 → `POST /api/words/:id/enrich`（文字 + 缺图）→ 刷新列表。
 
-**批量**：`POST /api/words/import` 返回 `ids[]` → 前端并发 3 个 `enrich`，顶部显示 `AI 补齐中 2/5…` → 全部完成后统一刷新。
+**批量**：`POST /api/words/import` 返回 `ids[]` → 前端并发 3 个 `enrich`，每个词会补文字和缺图，顶部显示 `AI 补齐中 2/5…` → 全部完成后统一刷新。
 
 **故事**：进度页按钮 → `POST /api/decks/:id/story` → 写回 `decks.story/scene` → 重渲染。
+
+**配图（单个）**：管理页编辑弹窗 →「AI 配图」→ `POST /api/ai/image` → 预览 → 点「保存」才随表单写进 `words.image`。新增单词也能先生成再保存。
+
+**配图（批量）**：单词列表右上角「AI 配图」→ 只挑 `image` 为空的词 → 并发 2 个 `POST /api/words/:id/image` → 顶部显示进度 → 结束后刷新列表缩略图。
 
 ## 8. 错误处理
 
@@ -132,6 +164,7 @@ Authorization: Bearer <key>
 | 429 | `请求太频繁（429），稍后再试` |
 | 超时 | `DeepSeek 接口超时` |
 | 模型没给 JSON | `模型没有返回 JSON` |
+| SVG 不合法/不安全 | `模型没有返回可用的图片` |
 
 前端的 `api()` 会优先读响应里的 `error` 字段，直接 toast 出来。
 
@@ -167,6 +200,12 @@ DEEPSEEK_API_KEY=sk-test DEEPSEEK_BASE_URL=http://127.0.0.1:4620 \
 
 这样能跑通「补词、批量、故事、错误分支」，不花 token，也不碰真实数据。**测 AI 相关改动时务必用临时 `DB_PATH`**，别在线上库上试。
 
+测配图时，把 stub 返回的 content 换成下面这样即可（路由只认 `svg` 字段）：
+
+```js
+JSON.stringify({ svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><circle cx="256" cy="256" r="160" fill="#f6c453"/></svg>' })
+```
+
 ## 10. 加一个新 AI 能力（五步）
 
 1. 在 `llm.js` 里加一个 `export async function xxx(cfg, ...)`，内部复用 `chat()` + `extractJson()` + `clamp()`
@@ -181,3 +220,4 @@ DEEPSEEK_API_KEY=sk-test DEEPSEEK_BASE_URL=http://127.0.0.1:4620 \
 - 模型输出一律不可信：先校验类型、再截断长度、最后才入库
 - 一次只补「空字段」，不覆盖用户内容——这是这个项目最重要的数据不变量
 - `response_format: json_object` 是 DeepSeek 的能力；换别家不支持时，把这行去掉，靠提示词约束
+- **DeepSeek 没有文生图接口**：配图走的是「模型写 SVG → 服务端转 base64」，所以是扁平矢量风，不是照片级图片。以后接入真正的文生图服务，只需换掉 `generateWordImage()`，`words.image` 的 data URI 格式和前端都不用动

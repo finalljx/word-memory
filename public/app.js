@@ -230,9 +230,15 @@ function renderCard(index = null) {
           <div class="back-top">
             <span class="cn">${esc(w.cn || '待补齐')}${w.deckTitle ? `<span class="deck-tag">${esc(w.deckTitle)}</span>` : ''}</span>
             ${w.pos ? `<span class="pos">${esc(w.pos)}</span>` : ''}
+            ${w.image ? `<img class="back-thumb" src="${esc(w.image)}" alt="" />` : ''}
             <button class="speak back-speak" data-say="${esc(w.word)}" title="听发音 (S)">🔊</button>
           </div>
-          <div class="back-body">
+          <div class="back-body ${w.image ? 'has-image' : ''}">
+            ${
+              w.image
+                ? `<figure class="card-image"><img src="${esc(w.image)}" alt="${esc(w.word)} 的配图" /></figure>`
+                : ''
+            }
             <div class="col">
               <div class="def-block">
                 <span class="label">英文解释</span>
@@ -627,6 +633,7 @@ function renderQuiz() {
         </div>
         <div class="spell-hint ${S.spellHint ? '' : 'hidden'}" id="spell-hint">
           <span class="q-sub" style="margin:0">${esc(q.prompt)} · ${esc(q.ipa)}</span>
+          ${q.image ? `<img class="hint-img" src="${esc(q.image)}" alt="词义提示图" />` : ''}
         </div>
         <div class="spell-box">
           <input class="spell-input" id="spell-input" autocomplete="off" autocapitalize="off"
@@ -755,12 +762,17 @@ async function submitSpell() {
   }
 }
 
+function feedbackImage(src) {
+  return src ? `<img class="feedback-img" src="${esc(src)}" alt="单词配图" />` : '';
+}
+
 function showFeedback(res) {
   const fb = $('#q-fb');
   fb.className = `feedback ${res.correct ? 'ok' : 'no'}`;
-  fb.innerHTML = res.correct
+  const text = res.correct
     ? `✓ 对了 —— <b>${esc(res.answer)}</b> ${esc(res.cn)}<br>${esc(res.example)}`
     : `✗ 正确答案是 <b>${esc(res.answer)}</b>（${esc(res.cn)}）<br>${esc(res.hook)}`;
+  fb.innerHTML = `<div class="feedback-text">${text}</div>${feedbackImage(res.image)}`;
   const next = $('#q-next');
   next.innerHTML = `<button class="btn primary" id="next" style="flex:0 0 auto;padding:11px 22px">下一题 <kbd>↵</kbd></button>`;
   $('#next').addEventListener('click', loadQuiz);
@@ -797,10 +809,13 @@ function renderQuizReview(entry) {
       <h2 class="q-prompt" style="${q.type === 'cloze' ? 'font-size:clamp(20px,3vw,26px)' : ''}">${esc(prompt)}</h2>
       ${q.type === 'choice' && q.ipa ? `<p class="q-sub">${esc(q.ipa)}</p>` : ''}
       <div class="feedback ${entry.correct ? 'ok' : 'no'}">
-        ${entry.correct ? '✓ 答对了' : `✗ 正确答案是 <b>${esc(r.answer || '')}</b>`}
-        ${entry.userAnswer ? `<br>你的答案：${esc(entry.userAnswer)}` : ''}
-        ${r.cn ? `<br>${esc(r.cn)}` : ''}
-        ${r.example ? `<br>${esc(r.example)}` : ''}
+        <div class="feedback-text">
+          ${entry.correct ? '✓ 答对了' : `✗ 正确答案是 <b>${esc(r.answer || '')}</b>`}
+          ${entry.userAnswer ? `<br>你的答案：${esc(entry.userAnswer)}` : ''}
+          ${r.cn ? `<br>${esc(r.cn)}` : ''}
+          ${r.example ? `<br>${esc(r.example)}` : ''}
+        </div>
+        ${feedbackImage(r.image)}
       </div>
       <div class="next-row">
         <button class="btn small ghost" id="rv-prev" ${S.quizPos <= 0 ? 'disabled' : ''}>‹ 上一题</button>
@@ -1587,7 +1602,7 @@ function renderAiStatus() {
   state.className = `hint ${on ? 'ok' : ''}`;
   $('#ai-test').disabled = !on;
   $('#ai-hint').textContent = on
-    ? '添加单词后会自动补全空字段；已有内容不会被覆盖。也可以点每行的 AI 单独补齐。'
+    ? '添加单词后会自动补全空字段，缺配图会一起生成；已有内容不会被覆盖。也可以点每行的 AI 单独补齐。'
     : '没有检测到 API key。在 config.json 里填 deepseek.apiKey，或设置环境变量 DEEPSEEK_API_KEY，然后重启服务。';
 }
 
@@ -1597,7 +1612,13 @@ async function enrichOne(id, quiet = false) {
     { method: 'POST' }
   );
   await reloadState();
-  if (!quiet) toast(res.filled?.length ? `补齐了 ${res.filled.length} 个字段` : '字段已经齐了');
+  if (!quiet) {
+    const textCount = (res.filled || []).filter((k) => k !== 'image').length;
+    if (res.imageError) toast(`${textCount ? '文字补齐了，' : ''}配图失败：${res.imageError}`);
+    else if (textCount) toast(`补齐了 ${textCount} 个字段${res.imageGenerated ? '和配图' : ''}`);
+    else if (res.imageGenerated) toast('已补齐配图');
+    else toast('字段已经齐了');
+  }
   return res;
 }
 
@@ -1608,14 +1629,20 @@ async function enrichMany(ids, base = '') {
   let failed = 0;
   let done = 0;
   let firstError = '';
+  let imageFailed = 0;
+  let firstImageError = '';
   const prefix = base ? `${base} · ` : '';
 
   const worker = async () => {
     while (queue.length) {
       const id = queue.shift();
       try {
-        await enrichOne(id, true);
+        const res = await enrichOne(id, true);
         ok++;
+        if (res?.imageError) {
+          imageFailed++;
+          if (!firstImageError) firstImageError = res.imageError;
+        }
       } catch (e) {
         failed++;
         if (!firstError) firstError = e.message;
@@ -1629,7 +1656,8 @@ async function enrichMany(ids, base = '') {
   await reloadState();
   $('#bulk-msg').textContent =
     `${prefix}AI 补齐 ${ok} 个` +
-    (failed ? `，失败 ${failed} 个${firstError ? `（${firstError}）` : ''}` : '');
+    (failed ? `，失败 ${failed} 个${firstError ? `（${firstError}）` : ''}` : '') +
+    (imageFailed ? `，配图失败 ${imageFailed} 个${firstImageError ? `（${firstImageError}）` : ''}` : '');
 }
 
 async function reloadState() {
@@ -1670,7 +1698,9 @@ function renderAdmin() {
   const rows = pageItems
     .map(
       (w) => `<div class="atrow">
-        <span class="w">${esc(w.word)}</span>
+        <span class="w">${
+          w.image ? `<img class="thumb-mini" src="${esc(w.image)}" alt="" />` : ''
+        }${esc(w.word)}</span>
         <span class="hint">${esc(w.cn || '待补齐')}</span>
         <span class="${w.progress.wrongCount || w.progress.lastResult === 0 ? 'badge-wrong' : 'hint'}">${
           w.progress.wrongCount || (w.progress.lastResult === 0 ? '!' : '—')
@@ -1798,6 +1828,32 @@ function renderWrongList() {
   $('#wrong-list').innerHTML = rows + pager;
 }
 
+function setModalImage(src) {
+  const value = String(src || '');
+  const data = $('#modal-image-data');
+  if (data) data.value = value;
+  const box = $('#modal-image-preview');
+  if (box) {
+    box.innerHTML = value
+      ? `<img src="${esc(value)}" alt="单词配图预览" />`
+      : '<span class="image-empty">还没有配图</span>';
+  }
+  $('#modal-image-clear')?.classList.toggle('hidden', !value);
+  const gen = $('#modal-image-gen');
+  if (gen && !gen.disabled) gen.textContent = value ? '重新生成' : 'AI 配图';
+}
+
+function modalImagePayload(word) {
+  return {
+    word,
+    cn: $('#word-form [data-k="cn"]')?.value.trim() || '',
+    enDef: $('#word-form [data-k="enDef"]')?.value.trim() || '',
+    chunks: $('#word-form [data-k="chunks"]')?.value.trim() || '',
+    example: $('#word-form [data-k="example"]')?.value.trim() || '',
+    hook: $('#word-form [data-k="hook"]')?.value.trim() || '',
+  };
+}
+
 function openWordModal(word) {
   S.modalWordId = word ? word.id : null;
   $('#modal-title').textContent = word ? `编辑 · ${word.word}` : '新增单词';
@@ -1815,6 +1871,12 @@ function openWordModal(word) {
         : `<input class="input" data-k="${f.key}" value="${esc(value)}" />`;
     return `<label class="${f.full ? 'full' : ''}"><span>${f.label}</span>${input}</label>`;
   }).join('');
+  setModalImage(word?.image || '');
+  $('#modal-image-msg').textContent = '';
+  const gen = $('#modal-image-gen');
+  gen.disabled = !S.ai.enabled;
+  gen.textContent = word?.image ? '重新生成' : 'AI 配图';
+  gen.title = S.ai.enabled ? '' : '先在 config.json 或环境变量里配置 DeepSeek key';
   $('#modal').hidden = false;
   $('#modal-ai').classList.toggle('hidden', !S.ai.enabled);
   if (S.ai.enabled) {
@@ -1843,6 +1905,7 @@ function collectForm() {
     .split(/\n/)
     .map((s) => s.trim())
     .filter(Boolean);
+  data.image = $('#modal-image-data')?.value || '';
   return data;
 }
 
@@ -1868,8 +1931,8 @@ async function saveWord() {
     await reloadState();
     if (created && S.ai.enabled) {
       toast('已添加，AI 补齐中…');
-      await enrichOne(created.word.id, true);
-      toast('已添加并补齐');
+      const res = await enrichOne(created.word.id, true);
+      toast(res.imageError ? `已添加并补齐文字，配图失败：${res.imageError}` : '已添加并补齐');
     } else {
       toast(isEdit ? '已更新' : '已添加');
     }
@@ -1921,6 +1984,53 @@ async function bulkAdd() {
   }
 }
 
+async function generateMissingImages() {
+  if (!S.ai.enabled) return toast('先配置 DeepSeek key 才能生成配图');
+  const missing = S.words.filter((w) => !w.image);
+  if (!missing.length) return toast('当前词库的单词都有配图了');
+  if (!confirm(`给当前词库还缺图的 ${missing.length} 个单词生成配图？每个词会调用一次 DeepSeek，可能需要一会儿。`)) {
+    return;
+  }
+
+  const btn = $('#image-all');
+  const msg = $('#image-msg');
+  btn.disabled = true;
+  const total = missing.length;
+  const queue = missing.slice();
+  let done = 0;
+  let ok = 0;
+  let failed = 0;
+  let firstError = '';
+
+  const worker = async () => {
+    while (queue.length) {
+      const w = queue.shift();
+      try {
+        await api(`/api/words/${w.id}/image`, { method: 'POST' });
+        ok++;
+      } catch (e) {
+        failed++;
+        if (!firstError) firstError = e.message;
+      }
+      done++;
+      if (msg) msg.textContent = `配图 ${done}/${total}…`;
+    }
+  };
+
+  try {
+    await Promise.all([worker(), worker()]);
+  } finally {
+    btn.disabled = false;
+  }
+  await reloadState();
+  if (msg) msg.textContent = `配图 ${ok} 个${failed ? `，失败 ${failed}` : ''}`;
+  toast(
+    failed
+      ? `配图完成 ${ok} 个，${failed} 个失败${firstError ? `（${firstError}）` : ''}`
+      : `配图完成 ${ok} 个`
+  );
+}
+
 async function createNewDeck() {
   const title = $('#new-deck').value.trim();
   if (!title) return toast('先写个词库名');
@@ -1951,6 +2061,7 @@ function exportDeck() {
       extracts: w.extracts,
       synonyms: w.synonyms,
       antonyms: w.antonyms,
+      image: w.image || '',
     })),
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -2177,6 +2288,7 @@ $('#print-go').addEventListener('click', () => window.print());
 });
 
 $('#add-word').addEventListener('click', () => openWordModal(null));
+$('#image-all').addEventListener('click', generateMissingImages);
 
 $('#ai-test').addEventListener('click', async () => {
   const btn = $('#ai-test');
@@ -2211,10 +2323,41 @@ $('#clear-wrong').addEventListener('click', async () => {
   toast('错误标记已清除');
 });
 
+$('#modal-image-gen').addEventListener('click', async () => {
+  const word = $('#word-form [data-k="word"]')?.value.trim();
+  if (!word) return toast('先填单词');
+  const btn = $('#modal-image-gen');
+  const msg = $('#modal-image-msg');
+  btn.disabled = true;
+  btn.textContent = '画图中…';
+  msg.textContent = 'DeepSeek 正在画，可能要 10–30 秒…';
+  try {
+    const { image } = await api('/api/ai/image', {
+      method: 'POST',
+      body: JSON.stringify(modalImagePayload(word)),
+    });
+    setModalImage(image);
+    msg.textContent = '已生成，点「保存」后生效';
+  } catch (e) {
+    msg.textContent = '';
+    toast(e.message);
+  } finally {
+    btn.disabled = !S.ai.enabled;
+    btn.textContent = $('#modal-image-data')?.value ? '重新生成' : 'AI 配图';
+  }
+});
+
+$('#modal-image-clear').addEventListener('click', () => {
+  setModalImage('');
+  $('#modal-image-msg').textContent = '保存后移除配图';
+});
+
 $('#modal-ai').addEventListener('click', async () => {
   const word = $('#word-form [data-k="word"]')?.value.trim();
   if (!word) return toast('先填单词');
   const btn = $('#modal-ai');
+  const msg = $('#modal-image-msg');
+  msg.textContent = '';
   btn.disabled = true;
   btn.textContent = '补齐中…';
   try {
@@ -2234,7 +2377,30 @@ $('#modal-ai').addEventListener('click', async () => {
       const value = f.key === 'chunks' ? (fields.chunks || []).join('，') : f.key === 'extracts' ? (fields.extracts || []).join('\n') : fields[f.key] || '';
       if (value) el.value = value;
     }
-    toast('已补齐，可以改完再保存');
+
+    // 顺道补缺图；已经有图的不覆盖
+    const hasImage = Boolean($('#modal-image-data')?.value);
+    let imageError = '';
+    if (!hasImage) {
+      btn.textContent = '配图中…';
+      try {
+        const { image } = await api('/api/ai/image', {
+          method: 'POST',
+          body: JSON.stringify(modalImagePayload(word)),
+        });
+        setModalImage(image);
+      } catch (e) {
+        imageError = e.message;
+      }
+    }
+    if (imageError) msg.textContent = `配图失败：${imageError}`;
+    toast(
+      imageError
+        ? `文字已补齐，配图失败：${imageError}`
+        : hasImage
+          ? '已补齐，可以改完再保存'
+          : '已补齐文字和配图，可以改完再保存'
+    );
   } catch (e) {
     toast(e.message);
   } finally {

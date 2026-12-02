@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-一个给小学五年级（中文母语）用的英语单词记忆 Web 应用：翻转自测 + 间隔复习 + 三种自测题型 + AI 补词/编故事 + 打印。Node.js 单进程，SQLite 落盘，前端原生 JS，无构建步骤、无 npm 依赖。
+一个给小学五年级（中文母语）用的英语单词记忆 Web 应用：翻转自测 + 间隔复习 + 三种自测题型 + AI 补词/配图/编故事 + 打印。Node.js 单进程，SQLite 落盘，前端原生 JS，无构建步骤、无 npm 依赖。
 
 ## 跑起来
 
@@ -27,7 +27,7 @@ macOS 普通用户走双击：`启动词卡.command`（前台）、`制作桌面
 ```
 server.js     零依赖 HTTP 服务：静态文件 + 全部 /api 路由
 db.js         SQLite 建表 / 迁移 / 种子 / 查询 / 复习算法 / 出题
-llm.js        DeepSeek 客户端 + 提示词 + 三个能力（补词/故事/连通性）
+llm.js        DeepSeek 客户端 + 提示词 + 四个能力（补词/配图/故事/连通性）
 seed.js       两个内置词库（首次建库时写入）
 public/       index.html · style.css · app.js（单页，hash 路由）
 docs/llm.md   LLM 模块详细说明
@@ -40,11 +40,11 @@ data/words.db 运行时数据库（.gitignore）
 | 表 | 关键列 |
 |---|---|
 | `decks` | `id, title, story, scene, sort, last_opened_at` |
-| `words` | 14 个单词卡字段 + `deck_id, sort`，唯一约束 `(deck_id, word)` |
+| `words` | 15 个单词卡字段（含 `image` 配图 data URI）+ `deck_id, sort`，唯一约束 `(deck_id, word)` |
 | `progress` | `word_id, box, due_at, streak, total, correct, wrong_count, last_result, last_reviewed_at` |
 | `reviews` | 每次复习流水：`word_id, remembered, mode, elapsed_ms, created_at` |
 
-迁移函数在 `db.js` 顶部（`migrate` / `migrateDeckColumns` / `migrateWordUniqueness`），启动时自动跑，老库可以直接升级。
+迁移函数在 `db.js` 顶部（`migrate` / `migrateDeckColumns` / `migrateWordUniqueness` / `migrateWordImage`），启动时自动跑，老库可以直接升级。
 
 ## 核心机制
 
@@ -64,6 +64,16 @@ data/words.db 运行时数据库（.gitignore）
 - 默认英音（`uk`，有道 `type=1`）；`localStorage['wm.accent']='us'` 切美音，只是前端请求参数
 - 慢速靠 `playbackRate = 0.62` + `preservesPitch`（不变调），不要用降低采样或缩短时长的手段
 - 学习卡渲染时预加载当前词与下一个词；前端 `audioCache` 上限 30 条
+
+## 配图
+
+- 字段：`words.image`，存 `data:image/svg+xml;base64,…`（自包含，不落磁盘文件）
+- 生成：`generateWordImage()` 让 DeepSeek 写 SVG（DeepSeek 没有文生图接口）。输入单词 + 中文 + 例句 + 词块 + 主钩，**优先画例句场景**，不默认画表情/emoji/漂浮头像；服务端 `sanitizeSvg()` 挡脚本/外链后转 base64；上限 120KB
+- 写入：`POST /api/words/:id/image` 生成并落库；`POST /api/ai/image` 只预览不落库；`DELETE /api/words/:id/image` 清除。`PUT /api/words/:id`、`POST /api/words` 也接受 `image`
+- **AI 补齐会顺带补缺图**：`POST /api/words/:id/enrich` 在文字补齐后检查 `image`，缺就生成；已有图不覆盖。配图失败返回 `imageError`，文字结果已经落库，不回滚
+- 展示：学习卡**背面**左侧大图（≤900px 宽时改成标题栏 52px 缩略图，避免挤掉内容）；自测答完后在反馈区右侧显示，听写的「看提示」里也会带图；管理页列表 22px 缩略图、编辑弹窗 132px 预览
+- 管理页「AI 配图」只给 `image` 为空的词批量生成，确认后并发 2 个
+- **不要**在 `/api/state` 之外塞整张图；`/api/overview` 不带 `image`
 
 ## LLM
 
@@ -105,7 +115,8 @@ POST /api/review            GET  /api/quiz?deck=&type=choice|spell|cloze&exclude
 POST /api/quiz/answer       GET  /api/wrong
 POST /api/words             PUT/DELETE /api/words/:id
 POST /api/words/:id/enrich  POST /api/words/:id/reset
-POST /api/words/import      POST /api/wrong/clear
+POST /api/words/:id/image   DELETE /api/words/:id/image
+POST /api/ai/image          POST /api/words/import      POST /api/wrong/clear
 POST /api/decks   PATCH/DELETE /api/decks/:id   GET /api/decks/:id/words
 POST /api/decks/:id/story   GET  /api/backup/export   POST /api/backup/import
 GET  /api/audio?w=&accent=uk|us

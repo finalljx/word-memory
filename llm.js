@@ -94,9 +94,9 @@ function statusError(status) {
   return `DeepSeek 接口返回 ${status}`;
 }
 
-async function chat(cfg, messages) {
+async function chat(cfg, messages, opts = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs || cfg.timeoutMs);
   try {
     const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
       method: 'POST',
@@ -107,8 +107,8 @@ async function chat(cfg, messages) {
       body: JSON.stringify({
         model: cfg.model,
         messages,
-        temperature: 0.6,
-        max_tokens: 1200,
+        temperature: opts.temperature ?? 0.6,
+        max_tokens: opts.maxTokens ?? 1200,
         response_format: { type: 'json_object' },
       }),
       signal: controller.signal,
@@ -191,4 +191,77 @@ export async function generateStory(cfg, deckTitle, words) {
   const scene = clamp(data.scene, 400);
   if (!story) throw new Error('模型没有返回故事');
   return { story, scene };
+}
+
+/* ---------------- 单词配图 ---------------- */
+
+// DeepSeek 的 chat 接口只能出文字，所以这里让模型产出一段 SVG 插画，
+// 服务端再转成 data URI 存库。前端用 <img> 显示，SVG 里的脚本不会执行。
+const IMAGE_SYSTEM = `你是儿童英语单词卡的插画师。你的目标不是画一张通用的可爱图，而是画一张“看到图就想起这个英文单词”的记忆钩子。
+
+先看例句：只要例句能拍成画面，就优先画例句里的场景，把和单词直接相关的物体、动作、结果画出来。例句和词块优先于记忆钩子；钩子只用来理解词义，不要把钩子里的表情画成漂浮头像。
+- salty + "The chips are too salty." → 一盒薯条，盐罐正在撒盐，薯条上看得见盐粒。
+- horrible + "The weather is horrible today." → 乌云、暴雨、被吹翻的伞、水坑。
+- boring + "This film is boring. I want to sleep." → 昏暗的电影院，有人歪在座位上睡着。
+
+硬性规则：
+1. 名词画这个词指的东西；动词画动作；形容词画最能体现它的具体物体或场景。不要用抽象符号。
+2. 不要默认画表情、emoji、孤零零的大头、漂浮的头或只有脸的小人。只有单词本身是情绪（happy / sad / angry…）或例句的关键就是表情时，才画人物；人物要有完整身体，站在或坐在场景里，表情只是画面的一部分。
+3. 一张图 2-4 个有关系的物体，组成一个小场景；主体占 60% 左右，一眼能看出发生了什么。
+4. 不要画与词义无关的装饰：星星、问号、随机几何图形、漂浮碎片、第二个主体。
+5. 画面里绝对不能出现文字、字母、数字、水印。
+6. 儿童绘本风：扁平矢量、暖色背景、明快配色、粗轮廓，四周留白。
+7. 画布用 viewBox="0 0 512 512"，不要写 width / height。
+8. 只用这些 SVG 元素：svg、g、rect、circle、ellipse、path、line、polygon、polyline、defs、linearGradient、radialGradient、stop、clipPath。不要用 image、use、text、foreignObject、script、style、filter、animate。
+9. 颜色用十六进制；需要渐变时用 defs + linearGradient，靠 fill="url(#id)" 引用。
+10. 元素总数不超过 60 个，SVG 源码不超过 12KB；路径尽量简洁。
+11. 只输出一个 JSON 对象：{"svg":"<svg ...>...</svg>"}。svg 的值必须是完整、可直接渲染的 SVG 源码，不要带 markdown 围栏。`;
+
+const SVG_MAX_LEN = 32 * 1024;
+const SVG_BAD_TAG =
+  /<\s*(script|foreignobject|iframe|object|embed|image|use|audio|video|canvas|style|filter|animate|animatemotion|animatetransform|set)\b/i;
+const SVG_BAD_ATTR = /\son[a-z]+\s*=|(?:href|xlink:href)\s*=\s*["']\s*(?!#)|url\s*\(\s*["']?\s*(?!#)/i;
+const SVG_BAD_TEXT = /<!entity|javascript:|data:text\/html|<\?xml-stylesheet/i;
+
+/** 去掉围栏和前后杂字，只保留 <svg>…</svg>，并挡掉脚本/外链/事件属性 */
+function sanitizeSvg(input) {
+  let svg = String(input || '').trim();
+  const start = svg.toLowerCase().indexOf('<svg');
+  const end = svg.toLowerCase().lastIndexOf('</svg>');
+  if (start === -1 || end === -1) return '';
+  svg = svg.slice(start, end + 6).trim();
+  if (!svg || svg.length > SVG_MAX_LEN) return '';
+  if (SVG_BAD_TAG.test(svg) || SVG_BAD_ATTR.test(svg) || SVG_BAD_TEXT.test(svg)) return '';
+  if (!/^<svg[^>]*\sxmlns=/i.test(svg)) {
+    svg = svg.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  return svg;
+}
+
+/** 生成一张表现词义的 SVG 插画，返回 { svg }。写库/转 base64 由调用方做。 */
+export async function generateWordImage(cfg, word, info = {}) {
+  const lines = [`单词：${word}`];
+  if (info.cn) lines.push(`中文意思：${info.cn}`);
+  if (info.enDef) lines.push(`英文解释：${info.enDef}`);
+  if (info.chunks) lines.push(`常用词块：${info.chunks}`);
+  if (info.example) lines.push(`例句（优先画它）：${info.example}`);
+  if (info.hook) lines.push(`记忆钩子（只帮你理解词义，不要把里面的文字画出来）：${info.hook}`);
+
+  const content = await chat(
+    cfg,
+    [
+      { role: 'system', content: IMAGE_SYSTEM },
+      {
+        role: 'user',
+        content: `${lines.join('\n')}
+
+先想一下：孩子看到画面里的什么，会立刻想到「${word}」？把这个东西或动作画成主体，再配 1-2 个能说明场景的道具。只返回 JSON。`,
+      },
+    ],
+    { temperature: 0.85, maxTokens: 3200, timeoutMs: Math.max(cfg.timeoutMs, 60000) }
+  );
+  const data = extractJson(content);
+  const svg = sanitizeSvg(data.svg);
+  if (!svg) throw new Error('模型没有返回可用的图片');
+  return { svg };
 }

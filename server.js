@@ -33,7 +33,7 @@ import {
   replaceDbFromFile,
   saveDeckStory,
 } from './db.js';
-import { loadAiConfig, enrichWord, testConnection, generateStory } from './llm.js';
+import { loadAiConfig, enrichWord, testConnection, generateStory, generateWordImage } from './llm.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -171,6 +171,22 @@ async function serveStatic(res, pathname) {
 }
 
 const reEscape = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** 模型出的是 SVG 源码，落库前统一转成自包含的 base64 data URI */
+function svgToDataUri(svg) {
+  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
+}
+
+/** 配图提示词用的单词上下文：优先让模型画例句里的场景 */
+function imagePromptInfo(word) {
+  return {
+    cn: word.cn,
+    enDef: word.enDef,
+    chunks: (word.chunks || []).join('、'),
+    example: word.example,
+    hook: word.hook,
+  };
+}
 
 function missingWordsInStory(story, words) {
   const lower = String(story).toLowerCase();
@@ -338,6 +354,32 @@ async function handleApi(req, res, url) {
     return json(res, result.ok ? 200 : 502, result);
   }
 
+  // 只生成、不落库：给新增/编辑弹窗预览用，用户点保存才写进 words.image
+  if (req.method === 'POST' && pathname === '/api/ai/image') {
+    const cfg = loadAiConfig(__dirname);
+    if (!cfg.enabled) return json(res, 400, { error: '还没有配置 API key' });
+    const body = await readBody(req);
+    const word = String(body.word || '').trim();
+    if (!/^[A-Za-z][A-Za-z' .\-]{0,59}$/.test(word)) {
+      return json(res, 400, { error: '先填英文单词' });
+    }
+    try {
+      const chunks = Array.isArray(body.chunks)
+        ? body.chunks.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 3).join('、')
+        : String(body.chunks || '').trim().slice(0, 100);
+      const { svg } = await generateWordImage(cfg, word, {
+        cn: String(body.cn || '').slice(0, 80),
+        enDef: String(body.enDef || '').slice(0, 160),
+        chunks,
+        example: String(body.example || '').slice(0, 160),
+        hook: String(body.hook || '').slice(0, 220),
+      });
+      return json(res, 200, { image: svgToDataUri(svg) });
+    } catch (e) {
+      return json(res, 502, { error: e.message || '生成配图失败' });
+    }
+  }
+
   if (req.method === 'GET' && pathname === '/api/stats') {
     return json(res, 200, { stats: getStats(db, deckId) });
   }
@@ -422,31 +464,80 @@ async function handleApi(req, res, url) {
 
     const missingMap = wordMissingFields(current);
     const missing = Object.keys(missingMap).filter((k) => missingMap[k]);
-    if (!missing.length) {
-      return json(res, 200, { word: current, filled: [], message: '字段已经齐了' });
+    const needImage = !current.image;
+    if (!missing.length && !needImage) {
+      return json(res, 200, { word: current, filled: [], imageGenerated: false, message: '字段已经齐了' });
     }
 
-    try {
-      const filled = await enrichWord(
-        cfg,
-        current.word,
-        { cn: current.cn, pos: current.pos },
-        missing
-      );
-      const patch = {};
-      for (const key of missing) {
-        const value = filled[key];
-        const ok = Array.isArray(value) ? value.length > 0 : Boolean(value);
-        if (ok) patch[key] = value;
+    let filledKeys = [];
+    if (missing.length) {
+      try {
+        const filled = await enrichWord(
+          cfg,
+          current.word,
+          { cn: current.cn, pos: current.pos },
+          missing
+        );
+        const patch = {};
+        for (const key of missing) {
+          const value = filled[key];
+          const ok = Array.isArray(value) ? value.length > 0 : Boolean(value);
+          if (ok) patch[key] = value;
+        }
+        if (Object.keys(patch).length) {
+          updateWord(db, id, patch);
+          filledKeys = Object.keys(patch);
+        }
+      } catch (e) {
+        return json(res, 502, { error: e.message || '调用 DeepSeek 失败' });
       }
-      if (Object.keys(patch).length) updateWord(db, id, patch);
-      return json(res, 200, {
-        word: getWord(db, id),
-        filled: Object.keys(patch),
-        stats: getStats(db, deckId),
-      });
-    } catch (e) {
-      return json(res, 502, { error: e.message || '调用 DeepSeek 失败' });
+    }
+
+    // 文字补齐后（或本来就齐）再顺道补一张缺的配图；已有配图不动
+    let imageGenerated = false;
+    let imageError = '';
+    const updated = getWord(db, id) || current;
+    if (!updated.image) {
+      try {
+        const { svg } = await generateWordImage(cfg, updated.word, imagePromptInfo(updated));
+        updateWord(db, id, { image: svgToDataUri(svg) });
+        imageGenerated = true;
+        filledKeys.push('image');
+      } catch (e) {
+        imageError = e.message || '配图生成失败';
+      }
+    }
+
+    return json(res, 200, {
+      word: getWord(db, id),
+      filled: filledKeys,
+      imageGenerated,
+      imageError,
+      stats: getStats(db, deckId),
+    });
+  }
+
+  const imageMatch = pathname.match(/^\/api\/words\/(\d+)\/image$/);
+  if (imageMatch) {
+    const id = Number(imageMatch[1]);
+    const current = getWord(db, id);
+    if (!current) return json(res, 404, { error: 'word not found' });
+
+    if (req.method === 'DELETE') {
+      const word = updateWord(db, id, { image: '' });
+      return json(res, 200, { word });
+    }
+
+    if (req.method === 'POST') {
+      const cfg = loadAiConfig(__dirname);
+      if (!cfg.enabled) return json(res, 400, { error: '还没有配置 API key' });
+      try {
+        const { svg } = await generateWordImage(cfg, current.word, imagePromptInfo(current));
+        const word = updateWord(db, id, { image: svgToDataUri(svg) });
+        return json(res, 200, { word, image: word.image });
+      } catch (e) {
+        return json(res, 502, { error: e.message || '生成配图失败' });
+      }
     }
   }
 

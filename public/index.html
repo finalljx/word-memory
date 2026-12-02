@@ -109,14 +109,14 @@
             <button class="mini" id="ai-test">测试连接</button>
           </div>
           <p class="panel-note" id="ai-hint">
-            用 DeepSeek 自动补全音标、英文解释、主钩、例句、提取题等缺失字段；已填的字段不会被覆盖。
+            用 DeepSeek 自动补全音标、英文解释、主钩、例句、提取题等缺失字段；缺配图时会一起生成。已填的字段不会被覆盖。
           </p>
         </div>
 
         <div class="panel">
           <h3>快速录入</h3>
           <p class="panel-note">
-            一行一个。只写英文也可以，AI 会补中文和其余字段；也可以写成 <code>单词 | 中文 | 英文解释</code>。
+            一行一个。只写英文也可以，AI 会补中文、其余字段和缺的配图；也可以写成 <code>单词 | 中文 | 英文解释</code>。
           </p>
           <textarea id="bulk" rows="5" spellcheck="false"
             placeholder="fresh&#10;sweet&#10;spicy&#10;savoury"></textarea>
@@ -129,9 +129,13 @@
         <div class="panel">
           <div class="panel-head">
             <h3>单词列表 <span class="hint" id="word-count"></span></h3>
-            <button class="mini" id="add-word">＋ 新增单词</button>
+            <div class="head-actions">
+              <span class="hint" id="image-msg"></span>
+              <button class="mini" id="image-all">AI 配图</button>
+              <button class="mini" id="add-word">＋ 新增单词</button>
+            </div>
           </div>
-          <p class="panel-note">点「编辑」补全主钩、词块、例句；点「重置」把它的复习进度清零。</p>
+          <p class="panel-note">点「编辑」补全主钩、词块、例句，也可以在这里给单词生成配图；点「重置」把它的复习进度清零。</p>
           <div class="list-toolbar">
             <input id="word-search" class="input search" placeholder="搜单词或中文…" />
           </div>
@@ -233,6 +237,21 @@
         <div class="modal-head">
           <h3 id="modal-title">编辑单词</h3>
           <button class="icon-btn" id="modal-close" aria-label="关闭">✕</button>
+        </div>
+        <div class="image-field">
+          <div class="image-preview" id="modal-image-preview"></div>
+          <div class="image-info">
+            <span class="label">配图</span>
+            <p class="hint">
+              优先按例句画一张表现词义的记忆图，存成 base64 跟单词一起保存。先填好例句和词块，图会更贴词义。学习卡背面和自测答完后会显示。
+            </p>
+            <div class="row-actions">
+              <button class="btn small" id="modal-image-gen">AI 配图</button>
+              <button class="btn small hidden" id="modal-image-clear">移除</button>
+              <span class="hint" id="modal-image-msg"></span>
+            </div>
+          </div>
+          <input type="hidden" id="modal-image-data" value="" />
         </div>
         <div class="form" id="word-form"></div>
         <div class="row-actions end">
