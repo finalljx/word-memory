@@ -796,8 +796,6 @@ function renderQuiz() {
             : ''
         }
         <div class="listen-row">
-          <button class="btn small" id="play-big">🔊 再听一遍</button>
-          <button class="link-btn" id="play-slow">🐢 慢速</button>
           <button class="link-btn" id="toggle-hint">${S.spellHint ? '隐藏提示' : '看提示'}</button>
         </div>
         <div class="spell-hint ${S.spellHint ? '' : 'hidden'}" id="spell-hint">
@@ -815,8 +813,8 @@ function renderQuiz() {
     input.focus();
     const play = () => speak(q.answer || '');
     preloadAudio(q.answer || '');
-    $('#play-big').addEventListener('click', play);
-    $('#play-slow').addEventListener('click', () => speak(q.answer || '', 0.62));
+    // $('#play-big').addEventListener('click', play);
+    // $('#play-slow').addEventListener('click', () => speak(q.answer || '', 0.62));
     $('#toggle-hint').addEventListener('click', () => {
       S.spellHint = !S.spellHint;
       $('#spell-hint').classList.toggle('hidden', !S.spellHint);
