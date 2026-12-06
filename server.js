@@ -451,7 +451,6 @@ async function handleApi(req, res, url) {
       .split(',')
       .map(Number)
       .filter(Boolean);
-    const typeParam = searchParams.get('type');
     const scopeParam = searchParams.get('scope');
     let range = scopeParam === 'wrong' ? 'wrong' : scopeParam === 'custom' ? 'custom' : 'all';
     if (scopeParam === 'bank') {
@@ -463,7 +462,6 @@ async function handleApi(req, res, url) {
     const quiz = makeQuiz(
       db,
       deckId,
-      ['spell', 'cloze'].includes(typeParam) ? typeParam : 'spell',
       exclude,
       only,
       range,
@@ -477,8 +475,7 @@ async function handleApi(req, res, url) {
 
   if (req.method === 'POST' && pathname === '/api/quiz/answer') {
     const body = await readBody(req);
-    const answerType = ['spell', 'cloze'].includes(body.type) ? body.type : 'spell';
-    const result = answerQuiz(db, Number(body.wordId), answerType, body.answer);
+    const result = answerQuiz(db, Number(body.wordId), body.answer);
     if (!result) return json(res, 404, { error: 'word not found' });
     return json(res, 200, { ...result, stats: getStats(db, deckId) });
   }

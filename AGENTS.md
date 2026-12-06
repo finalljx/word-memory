@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-一个给小学五年级（中文母语）用的英语单词记忆 Web 应用：翻转自测 + 间隔复习 + 两种自测题型 + 自测题库 + AI 补词/配图/选中翻译/单词校验/编故事 + 打印。Node.js 单进程，SQLite 落盘，前端原生 JS，无构建步骤、无 npm 依赖。
+一个给小学五年级（中文母语）用的英语单词记忆 Web 应用：翻转自测 + 间隔复习 + 听写（含例句填空）+ 自测题库 + AI 补词/配图/选中翻译/单词校验/编故事 + 打印。Node.js 单进程，SQLite 落盘，前端原生 JS，无构建步骤、无 npm 依赖。
 
 ## 跑起来
 
@@ -54,9 +54,9 @@ data/words.db 运行时数据库（.gitignore）
 - **难词**：`wrong_count >= 2` 的词记忆箱封顶第 3 箱（4 天），学习卡标「难词」
 - **错词本**：全词库共享，`wrong_count > 0 || last_result = 0`
 - **全对闯关**：一轮错词进下一轮，直到某轮零错
-- **自测**：`spell / cloze` 两种题型，一轮内用 `exclude` 去重，全部过完给成绩单；选择题已取消，服务端 `type=choice` 会回退成听写
-- **切题型不换词**：前端 `retypeQuiz()` 带上 `word=<id>`，服务端 `makeQuiz(..., preferId)` 命中就出这个词（不受 `exclude` 影响）；未作答时原地替换历史，已作答时追加一题
+- **自测**：只有听写一种；`makeQuiz` 的 spell 题返回 `sentence`（例句里把单词挖空），前端同一页展示英文解释 + 例句填空 + 音频 + 输入；不再有 cloze 题型或切换按钮。一轮内用 `exclude` 去重，全部过完给成绩单
 - **自测快捷键**：输入框 `回车` = 检查；答题后 `Shift + 回车` = 下一题。输入框的回车会 `preventDefault` + `stopPropagation`，避免和全局快捷键双触发
+- **自测布局**：`#view-quiz` 用 `.quiz-shell` 三列（左「上一题」92px + 900px 题卡 + 右「下一题」），两侧按钮垂直居中；≤900px 时移到题卡上方一行。下一题在未答题时禁用，答完启用；在最新回看里点下一题直接出下一道新题
 - **学习队列**：`GET /api/queue` 按 `box asc, due_at asc` 取到期词
 - **模式**：学习用 `S.mode = all | wrong`；自测用独立的 `S.quizMode = all | wrong | bank`。错题筛选（词库/时间）两边共用；学习 `wrong` 用筛选后的错词，自测 `wrong` 传 `scope=wrong` + `since` / `wrongDeck`
 - **自测题库**：`quiz_banks` + `quiz_bank_words`，在管理页维护，可跨词库；自测 `scope=bank&bank=<id>`，服务端取题库 ID 列表复用 `makeQuiz` 的 custom 分支
@@ -67,7 +67,7 @@ data/words.db 运行时数据库（.gitignore）
 - 服务端把录音缓存在 `data/audio/<sha1>.mp3`，第二次起零网络；`AUDIO_DIR` 可覆盖缓存目录
 - 默认英音（`uk`，有道 `type=1`）；`localStorage['wm.accent']='us'` 切美音，只是前端请求参数
 - 慢速靠 `playbackRate = 0.62` + `preservesPitch`（不变调），不要用降低采样或缩短时长的手段
-- 例句填空的出题数据带 `answer`，用于 🔊 听发音 / 🐢 慢速按钮；不自动播放，避免直接泄题
+- 听写题同时返回 `sentence`（例句挖空）和 `answer`；音频直接读 `answer`，不再有单独的例句填空音频按钮
 - 学习卡渲染时预加载当前词与下一个词；前端 `audioCache` 上限 30 条
 
 ## 配图
@@ -101,6 +101,7 @@ data/words.db 运行时数据库（.gitignore）
 - 表：`quiz_banks`（题库）+ `quiz_bank_words`（题库↔单词），单词删除或题库删除都会级联清理
 - 管理页「自测题库」：新建 / 重命名 / 删除；“管理单词”里搜索全库单词加入或移除；题库只引用单词，不复制
 - 单词列表每行有「＋题库」：`GET /api/words/:id/quiz-banks` 返回题库和 `member`，选中加入后直接调 `POST /api/quiz-banks/:id/words`；一个词可进多个题库
+- 单词页支持多选：`S.wordPick` 存勾选 ID，`S.adminPageIds` 是本页全选范围；工具栏「加入自测题库」把多个 ID 一次 POST 进去，成功后 `clearWordPick()` 清空多选；已全在题库里的显示「已加入」
 - 自测页模式栏：学习页只显示「全部/错题」，自测页多一个「自选模式」；`S.mode` 和 `S.quizMode` 分开记
 - 自选模式：`GET /api/quiz?scope=bank&bank=<id>`，服务端取题库的 word_id 列表，复用 `makeQuiz` 的 custom 分支
 - 「只测错的」等临时子集仍走 `scope=custom&only=<ids>`；「再来一轮」清空子集，回到当前模式/题库
@@ -135,25 +136,28 @@ data/words.db 运行时数据库（.gitignore）
 | `peek / reviewLog` | 学习页回看：正在看的旧卡下标、每张卡的评分记录 |
 | `mastery / round / roundWrong` | 闯关 |
 | `mode` | 学习模式：`all` / `wrong` |
-| `quiz / quizType / quizSeen / quizWrong / quizScore` | 自测一轮的状态 |
+| `quiz / quizSeen / quizWrong / quizScore` | 自测一轮的状态 |
 | `quizMode / quizBankId / quizBanks` | 自测模式（all/wrong/bank）、选中的题库、题库列表 |
 | `quizOnly` | 只测错的等临时子集 ID；为空时按 `quizMode` 出题 |
 | `bankEditId / bankEditTitle / bankEditWords / bankPool / bankQuery` | 管理页题库编辑器的状态 |
 | `quizHistory / quizPos / quizReview` | 自测回看：题目历史、当前下标、是否在回看 |
 | `ai / wrongWords / overview` | AI 状态、全局错词、词库总览 |
 | `wordQuery / wordPage`、`deckQuery / deckPage` | 管理页单词搜索/分页、词库页搜索/分页 |
+| `adminTab / wordPick / adminPageIds` | 管理页当前 tab、多选单词 ID、本页全选范围 |
 | `print / printBack` | 打印预览 |
 
 主要渲染函数：`renderCard`（学习卡）、`renderQuiz`、`renderStats`、`renderAdmin`、`renderDecksPage`、`renderPrintSheet`。
 
 视图通过 `switchView(name)` 切换，hash 路由：`#quiz` `#stats` `#admin` `#decks` `#print/deck/<id>` `#print/wrong`。
 
+管理页用 `#admin-tabs` 分成 `words / banks / wrong / data` 四个 tab（`data-admin-panel` 对应面板），当前 tab 存 `wm.adminTab`；从自测页「管理题库」进来会切到 banks。
+
 ## 接口一览
 
 ```
 GET  /api/state?deck=       GET  /api/queue?deck=&exclude=
 GET  /api/overview          GET  /api/stats?deck=
-POST /api/review            GET  /api/quiz?deck=&type=spell|cloze&scope=&bank=&exclude=&only=&word=
+POST /api/review            GET  /api/quiz?deck=&type=spell&scope=&bank=&exclude=&only=&word=
 POST /api/quiz/answer       GET  /api/wrong
 POST /api/words             PUT/DELETE /api/words/:id
 POST /api/words/:id/enrich  POST /api/words/:id/reset

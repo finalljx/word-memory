@@ -79,15 +79,20 @@
 
       <!-- 自测 -->
       <section id="view-quiz" class="view hidden">
-        <div class="quiz-head">
-          <div class="segmented" id="quiz-type">
-            <button data-type="spell" class="active">听写</button>
-            <button data-type="cloze">例句填空</button>
+        <div class="quiz-shell">
+          <button class="quiz-side-nav" id="quiz-prev" disabled title="上一题">
+            <span class="arrow">‹</span><span class="side-label">上一题</span>
+          </button>
+          <div class="quiz-main">
+            <div class="quiz-head">
+              <div class="quiz-score" id="quiz-score">0 / 0</div>
+            </div>
+            <div class="quiz-body" id="quiz-body"></div>
           </div>
-          <button class="mini" id="quiz-prev" disabled>‹ 上一题</button>
-          <div class="quiz-score" id="quiz-score">0 / 0</div>
+          <button class="quiz-side-nav" id="quiz-next" disabled title="Shift + 回车">
+            <span class="arrow">›</span><span class="side-label">下一题</span><kbd class="side-kbd">⇧↵</kbd>
+          </button>
         </div>
-        <div class="quiz-body" id="quiz-body"></div>
       </section>
 
       <!-- 词库 -->
@@ -108,6 +113,14 @@
 
       <!-- 管理 -->
       <section id="view-admin" class="view hidden">
+        <div class="segmented admin-tabs" id="admin-tabs" role="tablist">
+          <button type="button" data-admin-tab="words" class="active" role="tab">单词</button>
+          <button type="button" data-admin-tab="banks" role="tab">自测题库</button>
+          <button type="button" data-admin-tab="wrong" role="tab">错词本</button>
+          <button type="button" data-admin-tab="data" role="tab">词库与备份</button>
+        </div>
+
+        <div class="admin-tab-panel" data-admin-panel="words">
         <div class="panel">
           <div class="panel-head">
             <h3>AI 补齐 <span class="hint" id="ai-state">检查中…</span></h3>
@@ -144,10 +157,17 @@
           <div class="list-toolbar">
             <input id="word-search" class="input search" placeholder="搜单词或中文…" />
           </div>
+          <div class="pick-bar" id="word-pick-bar" hidden>
+            <span class="hint">已选 <b id="word-pick-count">0</b> 个</span>
+            <button class="btn primary small" id="word-pick-bank">加入自测题库</button>
+            <button class="mini" id="word-pick-clear">清空</button>
+          </div>
           <div class="table" id="admin-table"></div>
           <div id="word-pager"></div>
         </div>
+        </div>
 
+        <div class="admin-tab-panel" data-admin-panel="banks" hidden>
         <div class="panel" id="quiz-bank-panel">
           <div class="panel-head">
             <h3>自测题库 <span class="hint" id="quiz-bank-count"></span></h3>
@@ -173,7 +193,9 @@
             <div class="bank-words" id="bank-word-list"></div>
           </div>
         </div>
+        </div>
 
+        <div class="admin-tab-panel" data-admin-panel="wrong" hidden>
         <div class="panel">
           <h3>错词本 <span class="hint" id="wrong-count"></span></h3>
           <p class="panel-note">所有词库共享。最近一次没记住、或累计错过的词，背对后自动移出。</p>
@@ -193,7 +215,9 @@
             <button class="btn small" id="clear-wrong">清除全部错误标记</button>
           </div>
         </div>
+        </div>
 
+        <div class="admin-tab-panel" data-admin-panel="data" hidden>
         <div class="panel">
           <h3>备份与迁移</h3>
           <p class="panel-note">
@@ -219,6 +243,7 @@
             <button class="btn small" id="import-deck">导入 JSON</button>
             <input type="file" id="import-file" accept=".json,application/json" hidden />
           </div>
+        </div>
         </div>
       </section>
 

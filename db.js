@@ -937,7 +937,6 @@ function pickOne(list, nowIso) {
 export function makeQuiz(
   db,
   deckId,
-  type = 'spell',
   exclude = [],
   only = [],
   range = 'all',
@@ -946,7 +945,6 @@ export function makeQuiz(
   preferId = 0
 ) {
   const nowIso = new Date().toISOString();
-  if (type !== 'cloze') type = 'spell';
   let all;
   if (range === 'custom') {
     // 临时自测词库：按 ID 跨词库取词，空集合直接结束
@@ -972,36 +970,6 @@ export function makeQuiz(
   const base = ready.length >= 2 ? ready : all;
   const scope = only.length ? base.filter((w) => only.includes(w.id)) : base;
 
-  // 例句填空：只挑例句里真的包含该词的词
-  if (type === 'cloze') {
-    const eligible = scope.filter(
-      (w) => w.example && new RegExp(escapeRe(w.word), 'i').test(w.example)
-    );
-    const remaining = eligible.filter((w) => !exclude.includes(w.id));
-    // 换题型时指定「还是这个词」：命中就用它，不必受去重限制
-    const preferred = preferId ? eligible.find((w) => w.id === preferId) : null;
-    if (!eligible.length) {
-      type = 'spell';
-    } else if (!remaining.length && !preferred) {
-      return { done: true, total: eligible.length };
-    } else {
-      const pick = preferred || pickOne(remaining, nowIso);
-      const sentence = pick.example.replace(new RegExp(escapeRe(pick.word), 'i'), '_____');
-      return {
-        type: 'cloze',
-        wordId: pick.id,
-        sentence,
-        cn: pick.cn,
-        ipa: pick.ipa,
-        pos: pick.pos,
-        answer: pick.word,
-        image: pick.image || '',
-        total: eligible.length,
-        remaining: remaining.length,
-      };
-    }
-  }
-
   const remaining = scope.filter((w) => !exclude.includes(w.id));
   const preferred = preferId ? scope.find((w) => w.id === preferId) : null;
   if (!remaining.length && !preferred) {
@@ -1009,22 +977,25 @@ export function makeQuiz(
   }
   const pick = preferred || pickOne(remaining, nowIso);
 
-  if (type === 'spell') {
-    return {
-      type: 'spell',
-      wordId: pick.id,
-      prompt: pick.cn,
-      ipa: pick.ipa,
-      enDef: pick.enDef,
-      syllables: pick.syllables,
-      pos: pick.pos,
-      answer: pick.word,
-      image: pick.image || '',
-      total: scope.length,
-      remaining: remaining.length,
-    };
-  }
+  const example = String(pick.example || '');
+  const exampleRe = new RegExp(escapeRe(pick.word), 'i');
+  const sentence =
+    example && exampleRe.test(example) ? example.replace(exampleRe, '_____') : '';
 
+  return {
+    type: 'spell',
+    wordId: pick.id,
+    prompt: pick.cn,
+    ipa: pick.ipa,
+    enDef: pick.enDef,
+    syllables: pick.syllables,
+    pos: pick.pos,
+    answer: pick.word,
+    sentence,
+    image: pick.image || '',
+    total: scope.length,
+    remaining: remaining.length,
+  };
 }
 
 const normalize = (s) =>
@@ -1035,11 +1006,11 @@ const normalize = (s) =>
     .replace(/\s+/g, ' ')
     .trim();
 
-export function answerQuiz(db, wordId, type, answer) {
+export function answerQuiz(db, wordId, answer) {
   const w = getWord(db, wordId);
   if (!w) return null;
   const correct = normalize(answer) === normalize(w.word);
-  const progress = applyReview(db, wordId, correct, type === 'cloze' ? 'cloze' : 'spell', 0);
+  const progress = applyReview(db, wordId, correct, 'spell', 0);
   return {
     correct,
     answer: w.word,
