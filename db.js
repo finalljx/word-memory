@@ -62,9 +62,23 @@ CREATE TABLE IF NOT EXISTS reviews (
   elapsed_ms INTEGER,
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS quiz_banks (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  sort INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS quiz_bank_words (
+  bank_id TEXT NOT NULL REFERENCES quiz_banks(id) ON DELETE CASCADE,
+  word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+  sort INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (bank_id, word_id)
+);
 CREATE INDEX IF NOT EXISTS idx_progress_due ON progress(due_at);
 CREATE INDEX IF NOT EXISTS idx_reviews_word ON reviews(word_id);
 CREATE INDEX IF NOT EXISTS idx_words_deck ON words(deck_id);
+CREATE INDEX IF NOT EXISTS idx_qbw_bank ON quiz_bank_words(bank_id);
+CREATE INDEX IF NOT EXISTS idx_qbw_word ON quiz_bank_words(word_id);
 `;
 
 let db = null;
@@ -311,6 +325,137 @@ const CARD_SELECT = `
   SELECT w.*, p.box, p.due_at, p.total, p.correct, p.wrong_count, p.last_result, p.last_reviewed_at
   FROM words w JOIN progress p ON p.word_id = w.id
 `;
+
+/* ---------------- 自测题库 ---------------- */
+
+export function listQuizBanks(db) {
+  return db
+    .prepare(
+      `SELECT b.id, b.title, b.sort, b.created_at,
+              (SELECT COUNT(*) FROM quiz_bank_words bw WHERE bw.bank_id = b.id) AS total
+       FROM quiz_banks b ORDER BY b.sort, b.created_at`
+    )
+    .all()
+    .map((b) => ({
+      id: b.id,
+      title: b.title,
+      sort: b.sort,
+      createdAt: b.created_at,
+      total: b.total,
+    }));
+}
+
+export function getQuizBank(db, id) {
+  const row = db
+    .prepare(
+      `SELECT b.id, b.title, b.sort, b.created_at,
+              (SELECT COUNT(*) FROM quiz_bank_words bw WHERE bw.bank_id = b.id) AS total
+       FROM quiz_banks b WHERE b.id = ?`
+    )
+    .get(id);
+  if (!row) return null;
+  return { id: row.id, title: row.title, sort: row.sort, createdAt: row.created_at, total: row.total };
+}
+
+function checkBankTitle(db, title, exceptId = '') {
+  const t = String(title || '').trim();
+  if (!t) throw fail('题库名不能为空', 'INVALID');
+  if (t.length > 80) throw fail('题库名太长（最多 80 个字）', 'INVALID');
+  const dup = db
+    .prepare('SELECT id FROM quiz_banks WHERE title = ? AND id <> ?')
+    .get(t, exceptId);
+  if (dup) throw fail(`「${t}」这个题库已经有了`, 'DUPLICATE');
+  return t;
+}
+
+export function createQuizBank(db, title) {
+  const t = checkBankTitle(db, title);
+  const id = `qb${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+  const maxSort = db.prepare('SELECT COALESCE(MAX(sort), 0) AS m FROM quiz_banks').get().m;
+  db.prepare('INSERT INTO quiz_banks (id, title, sort, created_at) VALUES (?, ?, ?, ?)').run(
+    id,
+    t,
+    maxSort + 1,
+    new Date().toISOString()
+  );
+  return id;
+}
+
+export function renameQuizBank(db, id, title) {
+  if (!getQuizBank(db, id)) throw fail('题库不存在', 'NOT_FOUND');
+  const t = checkBankTitle(db, title, id);
+  db.prepare('UPDATE quiz_banks SET title = ? WHERE id = ?').run(t, id);
+}
+
+export function deleteQuizBank(db, id) {
+  const r = db.prepare('DELETE FROM quiz_banks WHERE id = ?').run(id);
+  if (!r.changes) throw fail('题库不存在', 'NOT_FOUND');
+}
+
+export function listQuizBankWords(db, id) {
+  if (!getQuizBank(db, id)) throw fail('题库不存在', 'NOT_FOUND');
+  const rows = db
+    .prepare(
+      `${CARD_SELECT} JOIN quiz_bank_words bw ON bw.word_id = w.id
+       WHERE bw.bank_id = ? ORDER BY bw.sort, w.sort`
+    )
+    .all(id)
+    .map(toCard);
+  const titles = Object.fromEntries(
+    db.prepare('SELECT id, title FROM decks').all().map((d) => [d.id, d.title])
+  );
+  return rows.map((w) => ({ ...w, deckTitle: titles[w.deckId] || w.deckId }));
+}
+
+export function getWordQuizBankIds(db, wordId) {
+  return db
+    .prepare('SELECT bank_id FROM quiz_bank_words WHERE word_id = ?')
+    .all(wordId)
+    .map((r) => r.bank_id);
+}
+
+export function getQuizBankWordIds(db, id) {
+  return db
+    .prepare('SELECT word_id FROM quiz_bank_words WHERE bank_id = ? ORDER BY sort, word_id')
+    .all(id)
+    .map((r) => r.word_id);
+}
+
+export function addQuizBankWords(db, id, wordIds) {
+  if (!getQuizBank(db, id)) throw fail('题库不存在', 'NOT_FOUND');
+  const ids = [...new Set((Array.isArray(wordIds) ? wordIds : []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].slice(0, 300);
+  if (!ids.length) return 0;
+  const placeholders = ids.map(() => '?').join(',');
+  const exists = new Set(
+    db.prepare(`SELECT id FROM words WHERE id IN (${placeholders})`).all(...ids).map((r) => r.id)
+  );
+  const maxSort = db
+    .prepare('SELECT COALESCE(MAX(sort), 0) AS m FROM quiz_bank_words WHERE bank_id = ?')
+    .get(id).m;
+  const ins = db.prepare('INSERT OR IGNORE INTO quiz_bank_words (bank_id, word_id, sort) VALUES (?, ?, ?)');
+  let added = 0;
+  let sort = maxSort;
+  db.exec('BEGIN');
+  try {
+    for (const wordId of ids) {
+      if (!exists.has(wordId)) continue;
+      sort++;
+      added += ins.run(id, wordId, sort).changes;
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  return added;
+}
+
+export function removeQuizBankWord(db, id, wordId) {
+  if (!getQuizBank(db, id)) throw fail('题库不存在', 'NOT_FOUND');
+  return db
+    .prepare('DELETE FROM quiz_bank_words WHERE bank_id = ? AND word_id = ?')
+    .run(id, Number(wordId)).changes;
+}
 
 export function listDecks(db) {
   return db
@@ -655,6 +800,16 @@ function parseLine(line) {
   return { word: parts[0], cn: parts[1], enDef: (parts[2] ?? '').trim() };
 }
 
+/** 只解析，不写库：单条/批量导入前的校验要用到同一套解析规则 */
+export function parseImportItems(payload) {
+  if (Array.isArray(payload)) return payload;
+  const lines = String(payload || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.map(parseLine).filter(Boolean);
+}
+
 /**
  * 批量导入。同一个词库里已存在的词做「更新」而不是跳过，
  * 所以同一份词表重复粘贴不会报错，只会把新信息补进去。
@@ -662,17 +817,7 @@ function parseLine(line) {
 export function importWords(db, deckId, payload, opts = {}) {
   const result = { added: 0, updated: 0, skipped: 0, errors: [], ids: [] };
   const allowEmptyCn = Boolean(opts.aiEnabled);
-  let items = [];
-
-  if (Array.isArray(payload)) {
-    items = payload;
-  } else {
-    const lines = String(payload || '')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    items = lines.map(parseLine).filter(Boolean);
-  }
+  const items = parseImportItems(payload);
 
   for (const item of items) {
     if (item.error) {
@@ -780,13 +925,6 @@ export function clearWrong(db, deckId) {
   }
 }
 
-function shuffle(a) {
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-}
 
 const escapeRe = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -799,7 +937,7 @@ function pickOne(list, nowIso) {
 export function makeQuiz(
   db,
   deckId,
-  type = 'choice',
+  type = 'spell',
   exclude = [],
   only = [],
   range = 'all',
@@ -808,8 +946,18 @@ export function makeQuiz(
   preferId = 0
 ) {
   const nowIso = new Date().toISOString();
+  if (type !== 'cloze') type = 'spell';
   let all;
-  if (range === 'wrong') {
+  if (range === 'custom') {
+    // 临时自测词库：按 ID 跨词库取词，空集合直接结束
+    const ids = [...new Set(only.filter((id) => Number.isInteger(id) && id > 0))].slice(0, 300);
+    if (!ids.length) return { done: true, total: 0 };
+    const placeholders = ids.map(() => '?').join(',');
+    all = db
+      .prepare(`${CARD_SELECT} WHERE w.id IN (${placeholders}) ORDER BY w.sort`)
+      .all(...ids)
+      .map(toCard);
+  } else if (range === 'wrong') {
     all = getWrongWords(db, null);
     if (wrongDeck) all = all.filter((w) => w.deckId === wrongDeck);
     if (since) all = all.filter((w) => w.lastWrongAt && w.lastWrongAt >= since);
@@ -846,6 +994,7 @@ export function makeQuiz(
         cn: pick.cn,
         ipa: pick.ipa,
         pos: pick.pos,
+        answer: pick.word,
         image: pick.image || '',
         total: eligible.length,
         remaining: remaining.length,
@@ -876,27 +1025,6 @@ export function makeQuiz(
     };
   }
 
-  const promptType = Math.random() < 0.5 ? 'word' : 'def';
-  const others = shuffle(base.filter((w) => w.id !== pick.id)).slice(0, 3);
-  const options = shuffle(
-    [pick, ...others].map((w) => ({
-      key: w.id,
-      text: promptType === 'word' ? w.cn : w.word,
-    }))
-  );
-
-  return {
-    type: 'choice',
-    wordId: pick.id,
-    promptType,
-    prompt: promptType === 'word' ? pick.word : pick.enDef,
-    ipa: promptType === 'word' ? pick.ipa : '',
-    pos: promptType === 'word' ? pick.pos : '',
-    image: pick.image || '',
-    options,
-    total: scope.length,
-    remaining: remaining.length,
-  };
 }
 
 const normalize = (s) =>
@@ -910,9 +1038,8 @@ const normalize = (s) =>
 export function answerQuiz(db, wordId, type, answer) {
   const w = getWord(db, wordId);
   if (!w) return null;
-  const correct =
-    type === 'choice' ? Number(answer) === Number(wordId) : normalize(answer) === normalize(w.word);
-  const progress = applyReview(db, wordId, correct, type === 'choice' ? 'choice' : 'spell', 0);
+  const correct = normalize(answer) === normalize(w.word);
+  const progress = applyReview(db, wordId, correct, type === 'cloze' ? 'cloze' : 'spell', 0);
   return {
     correct,
     answer: w.word,

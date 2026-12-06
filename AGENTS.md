@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-一个给小学五年级（中文母语）用的英语单词记忆 Web 应用：翻转自测 + 间隔复习 + 三种自测题型 + AI 补词/配图/编故事 + 打印。Node.js 单进程，SQLite 落盘，前端原生 JS，无构建步骤、无 npm 依赖。
+一个给小学五年级（中文母语）用的英语单词记忆 Web 应用：翻转自测 + 间隔复习 + 两种自测题型 + 自测题库 + AI 补词/配图/选中翻译/单词校验/编故事 + 打印。Node.js 单进程，SQLite 落盘，前端原生 JS，无构建步骤、无 npm 依赖。
 
 ## 跑起来
 
@@ -27,7 +27,7 @@ macOS 普通用户走双击：`启动词卡.command`（前台）、`制作桌面
 ```
 server.js     零依赖 HTTP 服务：静态文件 + 全部 /api 路由
 db.js         SQLite 建表 / 迁移 / 种子 / 查询 / 复习算法 / 出题
-llm.js        DeepSeek 客户端 + 提示词 + 四个能力（补词/配图/故事/连通性）
+llm.js        DeepSeek 客户端 + 提示词 + 六个能力（补词/配图/选中翻译/单词校验/故事/连通性）
 seed.js       两个内置词库（首次建库时写入）
 public/       index.html · style.css · app.js（单页，hash 路由）
 docs/llm.md   LLM 模块详细说明
@@ -43,8 +43,10 @@ data/words.db 运行时数据库（.gitignore）
 | `words` | 15 个单词卡字段（含 `image` 配图 data URI）+ `deck_id, sort`，唯一约束 `(deck_id, word)` |
 | `progress` | `word_id, box, due_at, streak, total, correct, wrong_count, last_result, last_reviewed_at` |
 | `reviews` | 每次复习流水：`word_id, remembered, mode, elapsed_ms, created_at` |
+| `quiz_banks` | `id, title, sort, created_at` — 自测题库 |
+| `quiz_bank_words` | `bank_id, word_id, sort`，主键 `(bank_id, word_id)`，引用 `words`，删词/删题库级联 |
 
-迁移函数在 `db.js` 顶部（`migrate` / `migrateDeckColumns` / `migrateWordUniqueness` / `migrateWordImage`），启动时自动跑，老库可以直接升级。
+迁移函数在 `db.js` 顶部（`migrate` / `migrateDeckColumns` / `migrateWordUniqueness` / `migrateWordImage`），启动时自动跑，老库可以直接升级；新增的 `quiz_banks` / `quiz_bank_words` 由 `SCHEMA` 里的 `CREATE TABLE IF NOT EXISTS` 在下次打开时自动补建。
 
 ## 核心机制
 
@@ -52,10 +54,12 @@ data/words.db 运行时数据库（.gitignore）
 - **难词**：`wrong_count >= 2` 的词记忆箱封顶第 3 箱（4 天），学习卡标「难词」
 - **错词本**：全词库共享，`wrong_count > 0 || last_result = 0`
 - **全对闯关**：一轮错词进下一轮，直到某轮零错
-- **自测**：`choice / spell / cloze` 三种题型，一轮内用 `exclude` 去重，全部过完给成绩单
+- **自测**：`spell / cloze` 两种题型，一轮内用 `exclude` 去重，全部过完给成绩单；选择题已取消，服务端 `type=choice` 会回退成听写
 - **切题型不换词**：前端 `retypeQuiz()` 带上 `word=<id>`，服务端 `makeQuiz(..., preferId)` 命中就出这个词（不受 `exclude` 影响）；未作答时原地替换历史，已作答时追加一题
+- **自测快捷键**：输入框 `回车` = 检查；答题后 `Shift + 回车` = 下一题。输入框的回车会 `preventDefault` + `stopPropagation`，避免和全局快捷键双触发
 - **学习队列**：`GET /api/queue` 按 `box asc, due_at asc` 取到期词
-- **模式**：全局 `S.mode = all | wrong`，学习与自测共用；`wrong` 时学习队列是筛选后的错词，自测传 `scope=wrong` + `since` / `wrongDeck`
+- **模式**：学习用 `S.mode = all | wrong`；自测用独立的 `S.quizMode = all | wrong | bank`。错题筛选（词库/时间）两边共用；学习 `wrong` 用筛选后的错词，自测 `wrong` 传 `scope=wrong` + `since` / `wrongDeck`
+- **自测题库**：`quiz_banks` + `quiz_bank_words`，在管理页维护，可跨词库；自测 `scope=bank&bank=<id>`，服务端取题库 ID 列表复用 `makeQuiz` 的 custom 分支
 
 ## 发音
 
@@ -63,6 +67,7 @@ data/words.db 运行时数据库（.gitignore）
 - 服务端把录音缓存在 `data/audio/<sha1>.mp3`，第二次起零网络；`AUDIO_DIR` 可覆盖缓存目录
 - 默认英音（`uk`，有道 `type=1`）；`localStorage['wm.accent']='us'` 切美音，只是前端请求参数
 - 慢速靠 `playbackRate = 0.62` + `preservesPitch`（不变调），不要用降低采样或缩短时长的手段
+- 例句填空的出题数据带 `answer`，用于 🔊 听发音 / 🐢 慢速按钮；不自动播放，避免直接泄题
 - 学习卡渲染时预加载当前词与下一个词；前端 `audioCache` 上限 30 条
 
 ## 配图
@@ -74,6 +79,40 @@ data/words.db 运行时数据库（.gitignore）
 - 展示：学习卡**背面**左侧大图（≤900px 宽时改成标题栏 52px 缩略图，避免挤掉内容）；自测答完后在反馈区右侧显示，听写的「看提示」里也会带图；管理页列表 22px 缩略图、编辑弹窗 132px 预览
 - 管理页「AI 配图」只给 `image` 为空的词批量生成，确认后并发 2 个
 - **不要**在 `/api/state` 之外塞整张图；`/api/overview` 不带 `image`
+
+## 选中翻译
+
+- 只在学习页生效：选中 `#card-wrap` 里的文字，`mouseup` / `touchend` 后弹浮层
+- 走 `POST /api/ai/translate`，输入上限 300 字；英文→中文，中文→英文；前端按文本缓存最多 60 条
+- 选中文字后不触发翻卡：卡片 click 里检查当前 selection，并用 `translateGuardUntil` 挡住双击后的那次 click
+- 点浮层外、Esc、滚动、切视图、翻卡都会关闭；译文和错误都用 `textContent` 写入
+- AI 未配置时只显示提示，不发请求；选中超长也只提示
+
+## 单词校验
+
+- `checkWords(cfg, words)` 判断拼写/存在性；接受英式美式、词形、短语、专有名词，拿不准判有效
+- 单条新增在 `POST /api/words` 里先查 1 个，无效返回 400 `NOT_A_WORD`，前端弹表单内错误并给建议拼写
+- 批量导入只查新词，每 40 个一批；无效词先剔除再 `importWords`，写进 `errors`
+- 校验失败不阻塞：单条带 `warning` 原样添加，批量未校验部分原样导入
+- 没配 AI 时只做基本格式检查，不假装能判断拼写
+
+## 自测题库
+
+- 表：`quiz_banks`（题库）+ `quiz_bank_words`（题库↔单词），单词删除或题库删除都会级联清理
+- 管理页「自测题库」：新建 / 重命名 / 删除；“管理单词”里搜索全库单词加入或移除；题库只引用单词，不复制
+- 单词列表每行有「＋题库」：`GET /api/words/:id/quiz-banks` 返回题库和 `member`，选中加入后直接调 `POST /api/quiz-banks/:id/words`；一个词可进多个题库
+- 自测页模式栏：学习页只显示「全部/错题」，自测页多一个「自选模式」；`S.mode` 和 `S.quizMode` 分开记
+- 自选模式：`GET /api/quiz?scope=bank&bank=<id>`，服务端取题库的 word_id 列表，复用 `makeQuiz` 的 custom 分支
+- 「只测错的」等临时子集仍走 `scope=custom&only=<ids>`；「再来一轮」清空子集，回到当前模式/题库
+- 题库为空或所选题库没了：`renderQuizDone` 给「去管理题库」入口；`loadQuizBanks` 会回退到第一个题库
+- 持久化：`S.quizMode → wm.quizMode`，`S.quizBankId → wm.quizBank`，题库本身在数据库里
+
+## 单词语音输入
+
+- 新增 / 编辑单词弹窗的单词输入框旁有 🎤（`#word-mic`），用 Web Speech API 的 `SpeechRecognition` / `webkitSpeechRecognition` 把英文读进 word 字段
+- 识别语言跟发音口音走（`ACCENT_LANG`，en-GB / en-US）；只取 final transcript，清掉标点、限制 60 字
+- 关闭弹窗、保存、重新打开时 `stopWordSpeech()` 会 abort；识别错误给中文 toast；浏览器不支持时按钮置灰，点击提示换 Chrome
+- 语音只是填词，保存时仍会走单词存在性校验
 
 ## LLM
 
@@ -95,8 +134,11 @@ data/words.db 运行时数据库（.gitignore）
 | `queue / i / revealed / wrong` | 学习队列与进度 |
 | `peek / reviewLog` | 学习页回看：正在看的旧卡下标、每张卡的评分记录 |
 | `mastery / round / roundWrong` | 闯关 |
-| `mode` | 全局模式：`all` / `wrong`（学习、自测共用） |
+| `mode` | 学习模式：`all` / `wrong` |
 | `quiz / quizType / quizSeen / quizWrong / quizScore` | 自测一轮的状态 |
+| `quizMode / quizBankId / quizBanks` | 自测模式（all/wrong/bank）、选中的题库、题库列表 |
+| `quizOnly` | 只测错的等临时子集 ID；为空时按 `quizMode` 出题 |
+| `bankEditId / bankEditTitle / bankEditWords / bankPool / bankQuery` | 管理页题库编辑器的状态 |
 | `quizHistory / quizPos / quizReview` | 自测回看：题目历史、当前下标、是否在回看 |
 | `ai / wrongWords / overview` | AI 状态、全局错词、词库总览 |
 | `wordQuery / wordPage`、`deckQuery / deckPage` | 管理页单词搜索/分页、词库页搜索/分页 |
@@ -111,14 +153,17 @@ data/words.db 运行时数据库（.gitignore）
 ```
 GET  /api/state?deck=       GET  /api/queue?deck=&exclude=
 GET  /api/overview          GET  /api/stats?deck=
-POST /api/review            GET  /api/quiz?deck=&type=choice|spell|cloze&exclude=&only=&word=
+POST /api/review            GET  /api/quiz?deck=&type=spell|cloze&scope=&bank=&exclude=&only=&word=
 POST /api/quiz/answer       GET  /api/wrong
 POST /api/words             PUT/DELETE /api/words/:id
 POST /api/words/:id/enrich  POST /api/words/:id/reset
 POST /api/words/:id/image   DELETE /api/words/:id/image
-POST /api/ai/image          POST /api/words/import      POST /api/wrong/clear
+POST /api/ai/image          POST /api/ai/translate      POST /api/words/import      POST /api/wrong/clear
 POST /api/decks   PATCH/DELETE /api/decks/:id   GET /api/decks/:id/words
 POST /api/decks/:id/story   GET  /api/backup/export   POST /api/backup/import
+GET  /api/quiz-banks        POST /api/quiz-banks      GET/PATCH/DELETE /api/quiz-banks/:id
+GET  /api/words/:id/quiz-banks
+POST /api/quiz-banks/:id/words   DELETE /api/quiz-banks/:id/words/:wordId
 GET  /api/audio?w=&accent=uk|us
 ```
 

@@ -16,7 +16,7 @@ const S = {
   busy: false,
   view: 'learn',
   quiz: null,
-  quizType: 'choice',
+  quizType: 'spell',
   mode: localStorage.getItem('wm.mode') === 'wrong' ? 'wrong' : 'all',
   quizScore: { right: 0, total: 0 },
   quizSeen: new Set(),
@@ -26,6 +26,15 @@ const S = {
   quizReview: false,
   quizTotal: 0,
   quizOnly: [],
+  quizMode: 'all',
+  quizBankId: '',
+  quizStale: false,
+  quizBanks: [],
+  bankEditId: '',
+  bankEditTitle: '',
+  bankEditWords: [],
+  bankPool: [],
+  bankQuery: '',
   quizDone: false,
   spellHint: false,
   answered: false,
@@ -48,6 +57,14 @@ const S = {
 
 const WRONG_PAGE_SIZE = 10;
 
+// 学习页选中翻译
+const translateCache = new Map();
+let translateSeq = 0;
+let translateSource = '';
+let translateRect = null;
+let translateGuardUntil = 0;
+
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) =>
@@ -69,9 +86,144 @@ async function api(path, opts = {}) {
   return res.json();
 }
 
+/* ---------------- 学习页选中翻译 ---------------- */
+
+function hideTranslate() {
+  const el = $('#ai-translate');
+  if (!el) return;
+  el.hidden = true;
+  translateSeq++;
+  translateSource = '';
+  translateRect = null;
+}
+
+function selectionInCard() {
+  if (S.view !== 'learn') return null;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const text = sel.toString().replace(/\s+/g, ' ').trim();
+  if (!text || !/[A-Za-z\u4e00-\u9fa5]/.test(text)) return null;
+  const range = sel.getRangeAt(0);
+  const node = range.commonAncestorContainer;
+  const el = node.nodeType === 1 ? node : node.parentElement;
+  if (!el) return null;
+  if (el.closest('#ai-translate')) return { own: true, text, range };
+  const wrap = $('#card-wrap');
+  if (!wrap || !wrap.contains(el)) return null;
+  return { own: false, text, range };
+}
+
+function positionTranslate(rect) {
+  const el = $('#ai-translate');
+  if (!el || !rect) return;
+  const pad = 10;
+  const w = el.offsetWidth || 320;
+  const h = el.offsetHeight || 120;
+  let left = rect.left + rect.width / 2 - w / 2;
+  left = Math.max(pad, Math.min(left, window.innerWidth - w - pad));
+  let top = rect.top - h - 10;
+  if (top < pad) top = Math.min(rect.bottom + 10, window.innerHeight - h - pad);
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(Math.max(pad, top))}px`;
+}
+
+function showTranslateMessage(message) {
+  const out = $('#ai-translate-out');
+  if (!out) return;
+  out.className = 'ai-translate-out error';
+  out.textContent = message;
+  positionTranslate(translateRect);
+}
+
+function renderTranslate(text, translation, error) {
+  const out = $('#ai-translate-out');
+  if (!out) return;
+  out.className = 'ai-translate-out';
+  out.textContent = '';
+  if (error) {
+    out.classList.add('error');
+    out.textContent = `翻译失败：${error}`;
+    const retry = document.createElement('button');
+    retry.className = 'ai-translate-retry';
+    retry.textContent = '重试';
+    retry.addEventListener('click', () => requestTranslation(text));
+    out.append(retry);
+  } else {
+    out.textContent = translation;
+  }
+  positionTranslate(translateRect);
+}
+
+function requestTranslation(text) {
+  const cached = translateCache.get(text);
+  if (cached) {
+    renderTranslate(text, cached, '');
+    return;
+  }
+  const out = $('#ai-translate-out');
+  if (!out) return;
+  const seq = ++translateSeq;
+  out.className = 'ai-translate-out loading';
+  out.textContent = '翻译中…';
+  positionTranslate(translateRect);
+  api('/api/ai/translate', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  })
+    .then(({ translation }) => {
+      if (seq !== translateSeq) return;
+      if (translateCache.size >= 60) {
+        translateCache.delete(translateCache.keys().next().value);
+      }
+      translateCache.set(text, translation);
+      renderTranslate(text, translation, '');
+    })
+    .catch((e) => {
+      if (seq !== translateSeq) return;
+      renderTranslate(text, '', e.message || '翻译失败');
+    });
+}
+
+function showTranslate(text, range) {
+  const el = $('#ai-translate');
+  if (!el) return;
+  const rect = range.getBoundingClientRect();
+  if (!rect || (!rect.width && !rect.height)) return;
+  translateSource = text;
+  translateRect = rect;
+  translateGuardUntil = Date.now() + 400;
+
+  const src = $('#ai-translate-src');
+  if (src) src.textContent = text.length > 160 ? `${text.slice(0, 160)}…` : text;
+  el.hidden = false;
+  el.style.visibility = 'hidden';
+  positionTranslate(rect);
+  el.style.visibility = '';
+
+  if (!S.ai.enabled) {
+    showTranslateMessage('还没有配置 DeepSeek key，去管理页看看配置方法。');
+  } else if (text.length > 300) {
+    showTranslateMessage('选中内容太长，最多 300 字。');
+  } else {
+    requestTranslation(text);
+  }
+}
+
+function checkSelection() {
+  const info = selectionInCard();
+  if (!info) return;
+  if (info.own) return;
+  const el = $('#ai-translate');
+  if (info.text === translateSource && el && !el.hidden) return;
+  showTranslate(info.text, info.range);
+}
+
 /* ---------------- 初始化 ---------------- */
 
 async function init() {
+  const savedQuizMode = localStorage.getItem('wm.quizMode') || localStorage.getItem('wm.mode');
+  S.quizMode = ['all', 'wrong', 'bank'].includes(savedQuizMode) ? savedQuizMode : 'all';
+  S.quizBankId = localStorage.getItem('wm.quizBank') || '';
   try {
     const state = await api(`/api/state?deck=${encodeURIComponent(S.deckId)}`);
     if (!state.decks.some((d) => d.id === S.deckId)) S.deckId = state.decks[0].id;
@@ -82,6 +234,7 @@ async function init() {
     renderToday();
     await loadAiStatus();
     await loadWrong();
+    await loadQuizBanks();
     renderModeBar();
     await startSession();
     const initial = location.hash.replace('#', '');
@@ -193,6 +346,7 @@ function updateSessionBar(total, done) {
 }
 
 function renderCard(index = null) {
+  hideTranslate();
   const peeking = Number.isInteger(index);
   const idx = peeking ? index : S.i;
   const w = S.queue[idx];
@@ -265,6 +419,8 @@ function renderCard(index = null) {
   const card = $('#card');
   card.addEventListener('click', (e) => {
     if (e.target.closest('.speak')) return;
+    if (String(window.getSelection()?.toString() || '').trim()) return;
+    if (Date.now() < translateGuardUntil) return;
     if (!S.revealed) flip();
   });
   card.querySelectorAll('.speak').forEach((btn) => {
@@ -471,14 +627,23 @@ async function loadQuiz() {
 }
 
 function quizParams(extra = {}) {
-  const params = new URLSearchParams({ deck: S.deckId, type: S.quizType, scope: S.mode });
-  if (S.mode === 'wrong') {
-    const since = wrongSince();
-    if (since) params.set('since', since);
-    if (S.wrongFilterDeck !== 'all') params.set('wrongDeck', S.wrongFilterDeck);
+  const params = new URLSearchParams({ deck: S.deckId, type: S.quizType });
+  if (S.quizOnly.length) {
+    // 只测错的等临时子集：直接按 ID 出题
+    params.set('scope', 'custom');
+    params.set('only', S.quizOnly.join(','));
+  } else if (S.quizMode === 'bank') {
+    params.set('scope', 'bank');
+    if (S.quizBankId) params.set('bank', S.quizBankId);
+  } else {
+    params.set('scope', S.quizMode);
+    if (S.quizMode === 'wrong') {
+      const since = wrongSince();
+      if (since) params.set('since', since);
+      if (S.wrongFilterDeck !== 'all') params.set('wrongDeck', S.wrongFilterDeck);
+    }
   }
   if (S.quizSeen.size) params.set('exclude', [...S.quizSeen].join(','));
-  if (S.quizOnly.length) params.set('only', S.quizOnly.join(','));
   for (const [key, value] of Object.entries(extra)) {
     if (value) params.set(key, String(value));
   }
@@ -535,7 +700,16 @@ function resetQuizState() {
 function startQuizRound(only = []) {
   resetQuizState();
   S.quizOnly = only.slice();
-  loadQuiz();
+  updateModeBar();
+  if (S.quizMode === 'bank' && !S.quizBankId) {
+    S.quiz = null;
+    S.quizDone = true;
+    S.quizTotal = 0;
+    S.quizScore = { right: 0, total: 0 };
+    renderQuizDone();
+    return;
+  }
+  return loadQuiz();
 }
 
 function renderQuizDone() {
@@ -544,6 +718,41 @@ function renderQuizDone() {
   if (prevBtn) prevBtn.disabled = true;
   const total = S.quizScore.total;
   if (!total) {
+    if (S.quizMode === 'bank') {
+      const bank = S.quizBanks.find((b) => b.id === S.quizBankId);
+      const noBank = !bank;
+      const empty = !bank || !bank.total;
+      $('#quiz-score').textContent = '0 / 0';
+      $('#quiz-body').innerHTML = `
+        <div class="done">
+          <h2>${
+            noBank ? '还没有自测题库' : empty ? `「${esc(bank.title)}」还没有单词` : '这个题库暂时没有可测的词'
+          }</h2>
+          <p>去管理页的「自测题库」里创建题库、添加单词，再回来自测。</p>
+          <div class="done-actions">
+            <button class="btn primary" id="quiz-bank-go-admin">去管理题库</button>
+            <button class="btn ghost" id="quiz-empty-back">去学习</button>
+          </div>
+        </div>`;
+      $('#quiz-bank-go-admin').addEventListener('click', openBankAdmin);
+      $('#quiz-empty-back').addEventListener('click', () => switchView('learn'));
+      return;
+    }
+    if (S.quizMode === 'all') {
+      $('#quiz-score').textContent = '0 / 0';
+      $('#quiz-body').innerHTML = `
+        <div class="done">
+          <h2>这个词库还没有可测的单词</h2>
+          <p>先去管理页添加单词，或者切到自选模式挑一个题库。</p>
+          <div class="done-actions">
+            <button class="btn primary" id="quiz-empty-admin">去管理页</button>
+            <button class="btn ghost" id="quiz-empty-back">去学习</button>
+          </div>
+        </div>`;
+      $('#quiz-empty-admin').addEventListener('click', () => switchView('admin'));
+      $('#quiz-empty-back').addEventListener('click', () => switchView('learn'));
+      return;
+    }
     $('#quiz-score').textContent = '0 / 0';
     $('#quiz-body').innerHTML = `
       <div class="done">
@@ -597,6 +806,10 @@ function renderQuiz() {
         <div class="q-kicker">例句填空 · 把单词填回去</div>
         <h2 class="q-prompt cloze-sentence">${esc(q.sentence)}</h2>
         <p class="q-sub">${esc(q.cn)}</p>
+        <div class="listen-row cloze-listen">
+          <button class="btn small" id="cloze-play">🔊 听发音</button>
+          <button class="link-btn" id="cloze-slow">🐢 慢速</button>
+        </div>
         <div class="spell-box">
           <input class="spell-input" id="spell-input" autocomplete="off" autocapitalize="off"
                  spellcheck="false" placeholder="填这个空" />
@@ -607,9 +820,16 @@ function renderQuiz() {
       </div>`;
     const input = $('#spell-input');
     input.focus();
+    const playCloze = () => speak(q.answer || '');
+    preloadAudio(q.answer || '');
+    $('#cloze-play').addEventListener('click', playCloze);
+    $('#cloze-slow').addEventListener('click', () => speak(q.answer || '', 0.62));
     $('#check').addEventListener('click', submitSpell);
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') submitSpell();
+      if (e.key !== 'Enter' || e.shiftKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      submitSpell();
     });
     return;
   }
@@ -656,75 +876,18 @@ function renderQuiz() {
     });
     $('#check').addEventListener('click', submitSpell);
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') submitSpell();
+      if (e.key !== 'Enter' || e.shiftKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      submitSpell();
     });
     setTimeout(play, 250);
     return;
   }
 
-  const isWord = q.promptType === 'word';
-  body.innerHTML = `
-    <div class="q-card">
-      <div class="q-kicker">${isWord ? '看单词选中文' : '看解释选单词'}</div>
-      <h2 class="q-prompt" style="${isWord ? '' : 'font-size:clamp(20px,4vw,26px)'}">${esc(q.prompt)}</h2>
-      <p class="q-sub">${isWord ? esc(q.ipa) : '选出对应的英文单词'}</p>
-      <div class="q-options">
-        ${q.options
-          .map(
-            (o, idx) =>
-              `<button class="option" data-key="${o.key}">
-                 <span class="idx">${idx + 1}</span><span>${esc(o.text)}</span>
-               </button>`
-          )
-          .join('')}
-      </div>
-      <div id="q-fb"></div>
-      <div class="next-row" id="q-next"></div>
-    </div>`;
 
-  $$('.option').forEach((btn) => {
-    btn.addEventListener('click', () => submitChoice(Number(btn.dataset.key), btn));
-  });
 }
 
-async function submitChoice(key, btn) {
-  if (S.answered) return;
-  S.answered = true;
-  $$('.option').forEach((b) => (b.disabled = true));
-  try {
-    const res = await api(`/api/quiz/answer?deck=${encodeURIComponent(S.deckId)}`, {
-      method: 'POST',
-      body: JSON.stringify({ wordId: S.quiz.wordId, type: 'choice', answer: key }),
-    });
-    S.stats = res.stats;
-    syncProgress(S.quiz.wordId, res.progress);
-    loadWrong();
-    renderToday();
-    S.quizScore.total++;
-    if (res.correct) S.quizScore.right++;
-    else S.quizWrong.add(S.quiz.wordId);
-    const entryC = S.quizHistory[S.quizPos];
-    if (entryC) {
-      entryC.answered = true;
-      entryC.correct = res.correct;
-      entryC.result = res;
-      entryC.userAnswer = S.quiz.options.find((o) => o.key === key)?.text || String(key);
-    }
-    renderQuizScore();
-
-    if (res.correct) btn.classList.add('right');
-    else {
-      btn.classList.add('wrong');
-      $$('.option').forEach((b) => {
-        if (Number(b.dataset.key) === S.quiz.wordId) b.classList.add('right');
-      });
-    }
-    showFeedback(res);
-  } catch (err) {
-    console.error(err);
-    toast('判定失败');
-  }
-}
 
 async function submitSpell() {
   if (S.answered) return;
@@ -774,7 +937,7 @@ function showFeedback(res) {
     : `✗ 正确答案是 <b>${esc(res.answer)}</b>（${esc(res.cn)}）<br>${esc(res.hook)}`;
   fb.innerHTML = `<div class="feedback-text">${text}</div>${feedbackImage(res.image)}`;
   const next = $('#q-next');
-  next.innerHTML = `<button class="btn primary" id="next" style="flex:0 0 auto;padding:11px 22px">下一题 <kbd>↵</kbd></button>`;
+  next.innerHTML = `<button class="btn primary" id="next" style="flex:0 0 auto;padding:11px 22px" title="Shift + 回车">下一题 <kbd>⇧↵</kbd></button>`;
   $('#next').addEventListener('click', loadQuiz);
 }
 
@@ -798,16 +961,15 @@ function quizGoTo(pos) {
 function renderQuizReview(entry) {
   const q = entry.quiz;
   const r = entry.result || {};
-  const kind = q.type === 'choice' ? '选择题' : q.type === 'cloze' ? '例句填空' : '听写';
-  const prompt =
-    q.type === 'choice' ? q.prompt : q.type === 'cloze' ? q.sentence : q.prompt;
+  const kind = q.type === 'cloze' ? '例句填空' : '听写';
+  const prompt = q.type === 'cloze' ? q.sentence : q.prompt;
   S.quizReview = true;
   updateQuizNav();
   $('#quiz-body').innerHTML = `
     <div class="q-card">
       <div class="q-kicker">回看第 ${S.quizPos + 1} 题 · ${kind}</div>
       <h2 class="q-prompt" style="${q.type === 'cloze' ? 'font-size:clamp(20px,3vw,26px)' : ''}">${esc(prompt)}</h2>
-      ${q.type === 'choice' && q.ipa ? `<p class="q-sub">${esc(q.ipa)}</p>` : ''}
+      ${q.type === 'spell' && q.ipa ? `<p class="q-sub">${esc(q.ipa)}</p>` : ''}
       <div class="feedback ${entry.correct ? 'ok' : 'no'}">
         <div class="feedback-text">
           ${entry.correct ? '✓ 答对了' : `✗ 正确答案是 <b>${esc(r.answer || '')}</b>`}
@@ -893,6 +1055,8 @@ function renderStats() {
 /* ---------------- 视图切换 ---------------- */
 
 function switchView(view) {
+  hideTranslate();
+  closeWordBankPicker();
   S.view = view;
   if (['learn', 'quiz', 'stats', 'admin', 'decks'].includes(view)) {
     const target = `#${view}`;
@@ -901,6 +1065,7 @@ function switchView(view) {
   $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${view}`));
   const modeBar = $('#mode-bar');
   if (modeBar) modeBar.classList.toggle('hidden', view !== 'learn' && view !== 'quiz');
+  renderModeBar();
   $$('#tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
   if (view === 'stats') {
     api(`/api/state?deck=${encodeURIComponent(S.deckId)}`)
@@ -912,7 +1077,14 @@ function switchView(view) {
       })
       .catch(() => {});
   }
-  if (view === 'quiz' && !S.quiz && !S.quizDone) loadQuiz();
+  if (view === 'quiz') {
+    if (S.quizStale) {
+      S.quizStale = false;
+      startQuizRound();
+    } else if (!S.quiz && !S.quizDone) {
+      startQuizRound();
+    }
+  }
   if (view === 'admin') renderAdmin();
   if (view === 'decks') loadDecksOverview();
 }
@@ -1119,12 +1291,31 @@ $('#btn-forgot').addEventListener('click', () => review(false));
 $('#btn-got').addEventListener('click', () => review(true));
 
 function setMode(mode) {
-  if (mode === S.mode) return;
+  if (S.view === 'quiz') {
+    if (mode === 'bank') {
+      if (S.quizMode === 'bank') return;
+      S.quizMode = 'bank';
+      localStorage.setItem('wm.quizMode', 'bank');
+      if (!S.quizBankId && S.quizBanks.length) {
+        S.quizBankId = S.quizBanks[0].id;
+        localStorage.setItem('wm.quizBank', S.quizBankId);
+      }
+      updateModeBar();
+      startQuizRound();
+      return;
+    }
+    if (mode === S.quizMode) return;
+    S.quizMode = mode;
+    localStorage.setItem('wm.quizMode', mode);
+    updateModeBar();
+    startQuizRound();
+    return;
+  }
+  if (mode === 'bank' || mode === S.mode) return;
   S.mode = mode;
   localStorage.setItem('wm.mode', mode);
-  renderModeBar();
-  if (S.view === 'quiz') startQuizRound();
-  else if (S.view === 'learn') startSession();
+  updateModeBar();
+  startSession();
 }
 
 function onModeFilterChange() {
@@ -1151,6 +1342,17 @@ $('#mode-date').addEventListener('change', (e) => {
 });
 
 $('#quiz-prev').addEventListener('click', () => quizGoTo(S.quizPos - 1));
+
+$('#quiz-bank').addEventListener('change', (e) => {
+  const id = e.target.value;
+  if (!id) return;
+  S.quizBankId = id;
+  localStorage.setItem('wm.quizBank', id);
+  renderQuizBankSelect();
+  if (S.view === 'quiz' && S.quizMode === 'bank') startQuizRound();
+});
+
+$('#quiz-bank-manage').addEventListener('click', openBankAdmin);
 
 $('#quiz-type').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-type]');
@@ -1181,7 +1383,10 @@ $('#reset').addEventListener('click', async () => {
 document.addEventListener('keydown', (e) => {
   const tag = (e.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea') {
-    if (e.key === 'Enter' && S.answered) loadQuiz();
+    if (S.view === 'quiz' && S.answered && e.key === 'Enter' && e.shiftKey) {
+      e.preventDefault();
+      loadQuiz();
+    }
     return;
   }
   if (S.view === 'learn') {
@@ -1196,16 +1401,15 @@ document.addEventListener('keydown', (e) => {
       speak(S.queue[S.i]?.word);
     }
   } else if (S.view === 'quiz' && S.quizReview) {
-    if (e.key === 'Enter') quizGoTo(S.quizPos + 1);
-    else if (e.key === 'ArrowLeft') quizGoTo(S.quizPos - 1);
-  } else if (S.view === 'quiz' && S.quiz?.type === 'choice' && !S.answered) {
-    const n = Number(e.key);
-    if (n >= 1 && n <= 4) {
-      const btn = $$('.option')[n - 1];
-      if (btn) btn.click();
-    }
+    if (e.key === 'Enter' && e.shiftKey) {
+      e.preventDefault();
+      quizGoTo(S.quizPos + 1);
+    } else if (e.key === 'ArrowLeft') quizGoTo(S.quizPos - 1);
   } else if (S.view === 'quiz' && S.answered) {
-    if (e.key === 'Enter') loadQuiz();
+    if (e.key === 'Enter' && e.shiftKey) {
+      e.preventDefault();
+      loadQuiz();
+    }
   }
 });
 
@@ -1229,18 +1433,402 @@ async function loadWrong() {
 function updateModeBar() {
   const bar = $('#mode-bar');
   if (!bar) return;
-  $$('#mode-switch button').forEach((b) =>
-    b.classList.toggle('active', b.dataset.mode === S.mode)
-  );
-  const filter = $('#mode-filter');
-  if (filter) filter.hidden = S.mode !== 'wrong';
+  const inQuiz = S.view === 'quiz';
+  const active = inQuiz ? S.quizMode : S.mode;
+  $$('#mode-switch button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === active);
+    if (b.dataset.mode === 'bank') b.classList.toggle('hidden', !inQuiz);
+  });
+  const errorFilter = $('#mode-filter');
+  if (errorFilter) errorFilter.hidden = active !== 'wrong';
+  const bankFilter = $('#bank-filter');
+  if (bankFilter) bankFilter.hidden = !(inQuiz && active === 'bank');
+  if (inQuiz && active === 'bank') renderQuizBankSelect();
   const count = $('#mode-count');
-  if (count) count.textContent = S.mode === 'wrong' ? `错词 ${filteredWrong().length} 个` : '';
+  if (count) count.textContent = active === 'wrong' ? `错词 ${filteredWrong().length} 个` : '';
 }
 
 function renderModeBar() {
   fillFilterSelect($('#mode-deck'), $('#mode-date'));
   updateModeBar();
+}
+
+/* ---------------- 自测题库 ---------------- */
+
+async function loadQuizBanks() {
+  const selectedBefore = S.quizBanks.find((b) => b.id === S.quizBankId)?.total;
+  try {
+    const r = await api('/api/quiz-banks');
+    S.quizBanks = r.banks || [];
+  } catch {
+    S.quizBanks = [];
+  }
+  if (!S.quizBanks.some((b) => b.id === S.quizBankId)) {
+    S.quizBankId = S.quizBanks[0]?.id || '';
+    localStorage.setItem('wm.quizBank', S.quizBankId);
+  }
+  const selectedAfter = S.quizBanks.find((b) => b.id === S.quizBankId)?.total;
+  if (S.quizMode === 'bank' && selectedBefore !== selectedAfter) S.quizStale = true;
+  if (S.bankEditId && !S.quizBanks.some((b) => b.id === S.bankEditId)) closeBankEditor();
+  renderQuizBankSelect();
+  renderQuizBanks();
+  updateModeBar();
+}
+
+async function refreshBankEditor() {
+  if (!S.bankEditId) return;
+  try {
+    const [detail, overview] = await Promise.all([
+      api(`/api/quiz-banks/${encodeURIComponent(S.bankEditId)}`),
+      api('/api/overview'),
+    ]);
+    S.bankEditWords = detail.words || [];
+    S.bankPool = [];
+    for (const deck of overview.decks || []) {
+      for (const w of deck.words || []) {
+        S.bankPool.push({ ...w, deckId: deck.id, deckTitle: deck.title });
+      }
+    }
+    renderBankEditor();
+  } catch {
+    closeBankEditor();
+  }
+}
+
+let wordBankWord = null;
+let wordBankMembers = new Set();
+
+async function openWordBankPicker(wordId) {
+  const word = S.words.find((w) => w.id === wordId);
+  if (!word) return;
+  wordBankWord = word;
+  wordBankMembers = new Set();
+  const title = $('#word-bank-title');
+  if (title) title.textContent = `「${word.word}」`;
+  const list = $('#word-bank-list');
+  if (list) list.innerHTML = '<div class="hint" style="padding:12px 0">加载中…</div>';
+  $('#word-bank-modal').hidden = false;
+  try {
+    const r = await api(`/api/words/${wordId}/quiz-banks`);
+    const banks = r.banks || [];
+    S.quizBanks = banks.map(({ member, ...b }) => b);
+    wordBankMembers = new Set(banks.filter((b) => b.member).map((b) => b.id));
+    renderWordBankPicker();
+    renderQuizBanks();
+    renderQuizBankSelect();
+  } catch (e) {
+    if (list) list.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+
+function renderWordBankPicker() {
+  const list = $('#word-bank-list');
+  if (!list || !wordBankWord) return;
+  if (!S.quizBanks.length) {
+    list.innerHTML = '<div class="empty">还没有自测题库，先去管理页新建一个。</div>';
+    return;
+  }
+  list.innerHTML = S.quizBanks
+    .map((b) => {
+      const joined = wordBankMembers.has(b.id);
+      return `<div class="word-bank-row">
+        <span class="w">${esc(b.title)}</span>
+        <span class="hint">${b.total} 个词</span>
+        ${
+          joined
+            ? '<span class="added">已加入</span>'
+            : `<button class="mini" data-word-bank-add="${esc(b.id)}">加入</button>`
+        }
+      </div>`;
+    })
+    .join('');
+}
+
+async function addWordToBank(bankId, btn) {
+  const word = wordBankWord;
+  if (!word) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '加入中…';
+  }
+  try {
+    const r = await api(`/api/quiz-banks/${encodeURIComponent(bankId)}/words`, {
+      method: 'POST',
+      body: JSON.stringify({ wordIds: [word.id] }),
+    });
+    S.quizBanks = r.banks || S.quizBanks;
+    wordBankMembers.add(bankId);
+    if (S.quizBankId === bankId) S.quizStale = true;
+    if (S.bankEditId === bankId && r.words) {
+      S.bankEditWords = r.words;
+      renderBankEditor();
+    }
+    renderWordBankPicker();
+    renderQuizBanks();
+    renderQuizBankSelect();
+    const bank = S.quizBanks.find((b) => b.id === bankId);
+    toast(
+      r.added
+        ? `「${word.word}」已加入「${bank?.title || '题库'}」`
+        : `「${word.word}」已经在这个题库里了`
+    );
+  } catch (e) {
+    toast(e.message);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '加入';
+    }
+  }
+}
+
+function closeWordBankPicker() {
+  const modal = $('#word-bank-modal');
+  if (modal) modal.hidden = true;
+  const list = $('#word-bank-list');
+  if (list) list.innerHTML = '';
+  wordBankWord = null;
+  wordBankMembers = new Set();
+}
+
+function renderQuizBankSelect() {
+  const sel = $('#quiz-bank');
+  if (!sel) return;
+  if (!S.quizBanks.length) {
+    sel.innerHTML = '<option value="">还没有题库</option>';
+    sel.disabled = true;
+  } else {
+    if (!S.quizBanks.some((b) => b.id === S.quizBankId)) {
+      S.quizBankId = S.quizBanks[0].id;
+      localStorage.setItem('wm.quizBank', S.quizBankId);
+    }
+    sel.disabled = false;
+    sel.innerHTML = S.quizBanks
+      .map((b) => `<option value="${esc(b.id)}">${esc(b.title)} · ${b.total}</option>`)
+      .join('');
+    sel.value = S.quizBankId;
+  }
+  const count = $('#bank-count');
+  if (count) {
+    const bank = S.quizBanks.find((b) => b.id === S.quizBankId);
+    count.textContent = bank ? `共 ${bank.total} 个词` : '先去管理页创建题库';
+  }
+}
+
+function renderQuizBanks() {
+  const list = $('#quiz-bank-list');
+  if (!list) return;
+  const count = $('#quiz-bank-count');
+  if (count) count.textContent = S.quizBanks.length ? `· ${S.quizBanks.length} 个` : '';
+  list.innerHTML = S.quizBanks.length
+    ? S.quizBanks
+        .map(
+          (b) => `<div class="bank-row">
+            <span class="w">${esc(b.title)}</span>
+            <span class="hint">${b.total} 个词</span>
+            <span class="ops">
+              <button class="mini" data-bank-edit="${esc(b.id)}">管理单词</button>
+              <button class="mini" data-bank-rename="${esc(b.id)}">重命名</button>
+              <button class="mini danger" data-bank-del="${esc(b.id)}">删除</button>
+            </span>
+          </div>`
+        )
+        .join('')
+    : `<div class="empty">还没有自测题库，上面新建一个。</div>`;
+}
+
+function openBankAdmin() {
+  const bankId = S.quizBankId;
+  switchView('admin');
+  setTimeout(() => {
+    $('#quiz-bank-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (bankId && S.quizBanks.some((b) => b.id === bankId)) openBankEditor(bankId);
+    else $('#quiz-bank-title')?.focus();
+  }, 80);
+}
+
+async function createQuizBankFlow() {
+  const input = $('#quiz-bank-title');
+  const title = input?.value.trim();
+  if (!title) return toast('先写个题库名');
+  try {
+    const r = await api('/api/quiz-banks', {
+      method: 'POST',
+      body: JSON.stringify({ title }),
+    });
+    if (input) input.value = '';
+    if (S.quizMode === 'bank') S.quizStale = true;
+    await loadQuizBanks();
+    await openBankEditor(r.id);
+    toast('题库已创建，可以添加单词');
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function renameQuizBankFlow(id) {
+  const bank = S.quizBanks.find((b) => b.id === id);
+  const title = prompt('新的题库名', bank?.title || '');
+  if (!title || title === bank?.title) return;
+  try {
+    await api(`/api/quiz-banks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    });
+    await loadQuizBanks();
+    if (S.bankEditId === id) {
+      S.bankEditTitle = title;
+      renderBankEditor();
+    }
+    toast('已改名');
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function deleteQuizBankFlow(id) {
+  const bank = S.quizBanks.find((b) => b.id === id);
+  if (!confirm(`删除题库「${bank?.title || ''}」？只删题库，不影响单词本身。`)) return;
+  try {
+    if (id === S.quizBankId) S.quizStale = true;
+    await api(`/api/quiz-banks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (S.bankEditId === id) closeBankEditor();
+    await loadQuizBanks();
+    toast('题库已删除');
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function openBankEditor(id) {
+  try {
+    const [detail, overview] = await Promise.all([
+      api(`/api/quiz-banks/${encodeURIComponent(id)}`),
+      api('/api/overview'),
+    ]);
+    S.bankEditId = id;
+    S.bankEditTitle = detail.bank?.title || '';
+    S.bankEditWords = detail.words || [];
+    S.bankPool = [];
+    for (const deck of overview.decks || []) {
+      for (const w of deck.words || []) {
+        S.bankPool.push({ ...w, deckId: deck.id, deckTitle: deck.title });
+      }
+    }
+    S.bankQuery = '';
+    const search = $('#bank-word-search');
+    if (search) search.value = '';
+    $('#quiz-bank-editor').hidden = false;
+    renderBankEditor();
+    $('#quiz-bank-editor')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+function closeBankEditor() {
+  S.bankEditId = '';
+  S.bankEditTitle = '';
+  S.bankEditWords = [];
+  S.bankQuery = '';
+  const box = $('#quiz-bank-editor');
+  if (box) box.hidden = true;
+}
+
+function renderBankEditor() {
+  const box = $('#quiz-bank-editor');
+  if (!box) return;
+  if (!S.bankEditId) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const title = $('#bank-editor-title');
+  if (title) title.textContent = `管理「${S.bankEditTitle || ''}」`;
+  const count = $('#bank-word-count');
+  if (count) count.textContent = `· ${S.bankEditWords.length} 个`;
+
+  const selected = new Set(S.bankEditWords.map((w) => w.id));
+  const q = S.bankQuery.trim().toLowerCase();
+  const results = $('#bank-word-results');
+  if (results) {
+    if (!q) {
+      results.innerHTML = '<div class="hint">输入单词或中文，搜索要加入题库的词。</div>';
+    } else {
+      const hits = S.bankPool
+        .filter(
+          (w) =>
+            !selected.has(w.id) &&
+            ((w.word || '').toLowerCase().includes(q) || (w.cn || '').toLowerCase().includes(q))
+        )
+        .slice(0, 20);
+      results.innerHTML = hits.length
+        ? hits
+            .map(
+              (w) => `<div class="bank-result-row">
+                <span class="w">${esc(w.word)}</span>
+                <span class="cn">${esc(w.cn || '待补齐')}</span>
+                <span class="deck-tag">${esc(w.deckTitle || '')}</span>
+                <button class="mini" data-bank-add="${w.id}">＋ 加入</button>
+              </div>`
+            )
+            .join('')
+        : '<div class="empty">没有匹配的单词</div>';
+    }
+  }
+
+  const list = $('#bank-word-list');
+  if (list) {
+    list.innerHTML = S.bankEditWords.length
+      ? S.bankEditWords
+          .map(
+            (w) => `<div class="bank-word-row">
+              <span class="w">${esc(w.word)}</span>
+              <span class="cn">${esc(w.cn || '待补齐')}</span>
+              <span class="deck-tag">${esc(w.deckTitle || '')}</span>
+              <button class="mini danger" data-bank-remove="${w.id}">移除</button>
+            </div>`
+          )
+          .join('')
+      : '<div class="empty">题库还是空的，从上面搜索添加。</div>';
+  }
+}
+
+async function addBankWord(wordId) {
+  if (!S.bankEditId) return;
+  try {
+    const r = await api(`/api/quiz-banks/${encodeURIComponent(S.bankEditId)}/words`, {
+      method: 'POST',
+      body: JSON.stringify({ wordIds: [wordId] }),
+    });
+    S.bankEditWords = r.words || [];
+    S.quizBanks = r.banks || S.quizBanks;
+    if (S.bankEditId === S.quizBankId) S.quizStale = true;
+    renderQuizBanks();
+    renderQuizBankSelect();
+    renderBankEditor();
+    toast('已加入题库');
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function removeBankWord(wordId) {
+  if (!S.bankEditId) return;
+  try {
+    const r = await api(
+      `/api/quiz-banks/${encodeURIComponent(S.bankEditId)}/words/${Number(wordId)}`,
+      { method: 'DELETE' }
+    );
+    S.bankEditWords = r.words || [];
+    S.quizBanks = r.banks || S.quizBanks;
+    if (S.bankEditId === S.quizBankId) S.quizStale = true;
+    renderQuizBanks();
+    renderQuizBankSelect();
+    renderBankEditor();
+    toast('已移除');
+  } catch (e) {
+    toast(e.message);
+  }
 }
 
 function startMastery(words) {
@@ -1467,6 +2055,8 @@ async function deleteDeckFlow(id) {
   }
   renderDecks();
   loadDecksOverview();
+  await loadQuizBanks();
+  await refreshBankEditor();
   toast('已删除');
 }
 
@@ -1565,6 +2155,134 @@ function closePrint() {
   document.body.classList.remove('printing');
   S.print = null;
   history.replaceState(null, '', '#' + (S.printBack || 'learn'));
+}
+
+/* ---------------- 单词语音输入 ---------------- */
+
+let wordRecognition = null;
+let wordListening = false;
+
+function getSpeechRecognition() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function cleanSpeechWord(text) {
+  return String(text || '')
+    .replace(/[^A-Za-z' .\-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[.'\- ]+|[.'\- ]+$/g, '')
+    .slice(0, 60);
+}
+
+function updateMicButton() {
+  const mic = $('#word-mic');
+  if (!mic) return;
+  const supported = Boolean(getSpeechRecognition());
+  mic.classList.toggle('listening', wordListening);
+  mic.classList.toggle('unsupported', !supported);
+  mic.textContent = wordListening ? '■' : '🎤';
+  mic.title = !supported
+    ? '当前浏览器不支持语音输入（建议用 Chrome）'
+    : wordListening
+      ? '正在听，点击停止'
+      : '语音输入单词';
+  mic.setAttribute('aria-pressed', wordListening ? 'true' : 'false');
+}
+
+function stopWordSpeech() {
+  const rec = wordRecognition;
+  wordRecognition = null;
+  wordListening = false;
+  updateMicButton();
+  if (rec) {
+    try {
+      rec.abort();
+    } catch {}
+  }
+}
+
+function createWordRecognition() {
+  const Ctor = getSpeechRecognition();
+  if (!Ctor) return null;
+  const rec = new Ctor();
+  rec.lang = ACCENT_LANG;
+  rec.continuous = false;
+  rec.interimResults = false;
+  rec.maxAlternatives = 3;
+
+  rec.onstart = () => {
+    wordListening = true;
+    updateMicButton();
+  };
+  rec.onend = () => {
+    wordListening = false;
+    if (wordRecognition === rec) wordRecognition = null;
+    updateMicButton();
+  };
+  rec.onerror = (event) => {
+    wordListening = false;
+    updateMicButton();
+    const err = event?.error || '';
+    if (err === 'aborted') return;
+    const messages = {
+      'not-allowed': '麦克风权限被拒绝了，允许后再试',
+      'service-not-allowed': '浏览器不允许使用语音识别',
+      'no-speech': '没听到声音，再试一次',
+      'audio-capture': '没有找到麦克风',
+      network: '语音识别服务连不上',
+    };
+    toast(messages[err] || `语音识别失败：${err || '未知错误'}`);
+  };
+  rec.onresult = (event) => {
+    let text = '';
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const result = event.results[i];
+      if (result.isFinal) text += result[0]?.transcript || '';
+    }
+    const word = cleanSpeechWord(text);
+    if (!word) {
+      toast('没听清，再试一次');
+      try {
+        rec.stop();
+      } catch {}
+      return;
+    }
+    const input = $('#word-form [data-k="word"]');
+    if (input) {
+      input.value = word;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.focus();
+      input.setSelectionRange(word.length, word.length);
+    }
+    try {
+      rec.stop();
+    } catch {}
+  };
+  return rec;
+}
+
+function toggleWordSpeech() {
+  if (!getSpeechRecognition()) {
+    toast('当前浏览器不支持语音输入，建议用 Chrome');
+    return;
+  }
+  if (wordListening) {
+    stopWordSpeech();
+    return;
+  }
+  if (!wordRecognition) wordRecognition = createWordRecognition();
+  if (!wordRecognition) return;
+  wordListening = true;
+  updateMicButton();
+  try {
+    wordRecognition.start();
+  } catch {
+    wordListening = false;
+    wordRecognition = null;
+    updateMicButton();
+    toast('语音识别启动失败，稍后再试');
+  }
 }
 
 /* ---------------- 管理 ---------------- */
@@ -1702,12 +2420,13 @@ function renderAdmin() {
           w.image ? `<img class="thumb-mini" src="${esc(w.image)}" alt="" />` : ''
         }${esc(w.word)}</span>
         <span class="hint">${esc(w.cn || '待补齐')}</span>
-        <span class="${w.progress.wrongCount || w.progress.lastResult === 0 ? 'badge-wrong' : 'hint'}">${
+        <span class="wrong ${w.progress.wrongCount || w.progress.lastResult === 0 ? 'badge-wrong' : 'hint'}">${
           w.progress.wrongCount || (w.progress.lastResult === 0 ? '!' : '—')
         }</span>
-        <span>${w.progress.box}</span>
+        <span class="box">${w.progress.box}</span>
         <span class="ops">
-          <button class="mini" data-enrich="${w.id}" ${S.ai.enabled ? '' : 'disabled'}>AI</button>
+          <button class="mini op-ai" data-enrich="${w.id}" ${S.ai.enabled ? '' : 'disabled'}>AI</button>
+          <button class="mini op-bank" data-word-bank="${w.id}" title="加入自测题库">＋题库</button>
           <button class="mini" data-edit="${w.id}">编辑</button>
           <button class="mini op-reset" data-reset="${w.id}">重置</button>
           <button class="mini danger" data-del="${w.id}">删除</button>
@@ -1717,7 +2436,7 @@ function renderAdmin() {
     .join('');
 
   $('#admin-table').innerHTML =
-    `<div class="atrow head"><span>单词</span><span>中文</span><span>错</span><span>箱</span><span style="text-align:right">操作</span></div>` +
+    `<div class="atrow head"><span>单词</span><span>中文</span><span class="wrong">错</span><span class="box">箱</span><span style="text-align:right">操作</span></div>` +
     (rows ||
       `<div class="empty">${q ? '没有匹配的单词' : '这个词库还没有词，用上面的快速录入加几个。'}</div>`);
 
@@ -1734,6 +2453,8 @@ function renderAdmin() {
   }
 
   renderWrongList();
+  renderQuizBanks();
+  if (S.bankEditId) renderBankEditor();
 }
 
 function filteredWrong() {
@@ -1855,6 +2576,7 @@ function modalImagePayload(word) {
 }
 
 function openWordModal(word) {
+  stopWordSpeech();
   S.modalWordId = word ? word.id : null;
   $('#modal-title').textContent = word ? `编辑 · ${word.word}` : '新增单词';
   $('#word-form').innerHTML = FORM_FIELDS.map((f) => {
@@ -1869,14 +2591,26 @@ function openWordModal(word) {
       f.type === 'textarea'
         ? `<textarea data-k="${f.key}" rows="2">${esc(value)}</textarea>`
         : `<input class="input" data-k="${f.key}" value="${esc(value)}" />`;
-    return `<label class="${f.full ? 'full' : ''}"><span>${f.label}</span>${input}</label>`;
+    const control =
+      f.key === 'word'
+        ? `<div class="input-with-mic">${input}<button type="button" class="mic-btn" id="word-mic" title="语音输入单词" aria-label="语音输入单词" aria-pressed="false">🎤</button></div>`
+        : input;
+    return `<label class="${f.full ? 'full' : ''}"><span>${f.label}</span>${control}</label>`;
   }).join('');
+  updateMicButton();
   setModalImage(word?.image || '');
   $('#modal-image-msg').textContent = '';
+  $('#word-error').hidden = true;
+  $('#word-error').textContent = '';
   const gen = $('#modal-image-gen');
   gen.disabled = !S.ai.enabled;
   gen.textContent = word?.image ? '重新生成' : 'AI 配图';
   gen.title = S.ai.enabled ? '' : '先在 config.json 或环境变量里配置 DeepSeek key';
+  const saveBtn = $('#modal-save');
+  if (saveBtn) {
+    saveBtn.disabled = false;
+    saveBtn.textContent = '保存';
+  }
   $('#modal').hidden = false;
   $('#modal-ai').classList.toggle('hidden', !S.ai.enabled);
   if (S.ai.enabled) {
@@ -1887,6 +2621,7 @@ function openWordModal(word) {
 }
 
 function closeModal() {
+  stopWordSpeech();
   $('#modal').hidden = true;
   S.modalWordId = null;
 }
@@ -1910,10 +2645,16 @@ function collectForm() {
 }
 
 async function saveWord() {
+  stopWordSpeech();
   const data = collectForm();
   if (!data.word) return toast('单词不能为空');
   if (!data.cn && !S.ai.enabled) return toast('中文不能为空（没配置 AI 时必填）');
   const isEdit = Boolean(S.modalWordId);
+  const saveBtn = $('#modal-save');
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '校验中…';
+  }
   try {
     let created = null;
     if (S.modalWordId) {
@@ -1927,17 +2668,33 @@ async function saveWord() {
         body: JSON.stringify({ ...data, deck: S.deckId }),
       });
     }
+    const warn = created?.warning ? `${created.warning}；` : '';
     closeModal();
     await reloadState();
     if (created && S.ai.enabled) {
       toast('已添加，AI 补齐中…');
       const res = await enrichOne(created.word.id, true);
-      toast(res.imageError ? `已添加并补齐文字，配图失败：${res.imageError}` : '已添加并补齐');
+      toast(warn + (res.imageError ? `已添加并补齐文字，配图失败：${res.imageError}` : '已添加并补齐'));
     } else {
-      toast(isEdit ? '已更新' : '已添加');
+      toast(warn + (isEdit ? '已更新' : '已添加'));
     }
   } catch (e) {
-    toast(e.message.replace(/^\d+\s*/, ''));
+    const msg = e.message.replace(/^\d+\s*/, '');
+    toast(msg);
+    const err = $('#word-error');
+    if (err) {
+      err.textContent = msg;
+      err.hidden = false;
+    }
+    if (msg.includes('不是有效的英语单词')) {
+      $('#word-form [data-k="word"]')?.focus();
+      $('#word-form [data-k="word"]')?.select();
+    }
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存';
+    }
   }
 }
 
@@ -1946,6 +2703,8 @@ async function deleteWord(id) {
   if (!confirm(`删除「${w?.word || ''}」？它的复习记录也会一起删掉。`)) return;
   await api(`/api/words/${id}`, { method: 'DELETE' });
   await reloadState();
+  await loadQuizBanks();
+  await refreshBankEditor();
   toast('已删除');
 }
 
@@ -1972,8 +2731,14 @@ async function bulkAdd() {
     if (r.updated) parts.push(`更新 ${r.updated}`);
     if (r.skipped) parts.push(`跳过 ${r.skipped}`);
     const base = parts.join(' · ');
-    $('#bulk-msg').textContent = base + (r.errors?.length ? `（${r.errors[0]}）` : '');
-    if (r.errors?.length) toast(r.errors.slice(0, 2).join('；'));
+    $('#bulk-msg').textContent =
+      base +
+      (r.warning ? ` · ${r.warning}` : '') +
+      (r.errors?.length ? `（${r.errors[0]}）` : '');
+    const notes = [];
+    if (r.errors?.length) notes.push(r.errors.slice(0, 2).join('；'));
+    if (r.warning) notes.push(r.warning);
+    if (notes.length) toast(notes.join('；'));
 
     const ids = r.ids || [];
     if (S.ai.enabled && ids.length) await enrichMany(ids, base);
@@ -2130,7 +2895,8 @@ $('#admin-table').addEventListener('click', (e) => {
         btn.disabled = false;
         btn.textContent = 'AI';
       });
-  } else if (btn.dataset.edit) openWordModal(S.words.find((w) => w.id === Number(btn.dataset.edit)));
+  } else if (btn.dataset.wordBank) openWordBankPicker(Number(btn.dataset.wordBank));
+  else if (btn.dataset.edit) openWordModal(S.words.find((w) => w.id === Number(btn.dataset.edit)));
   else if (btn.dataset.reset) resetOne(Number(btn.dataset.reset));
   else if (btn.dataset.del) deleteWord(Number(btn.dataset.del));
 });
@@ -2290,6 +3056,48 @@ $('#print-go').addEventListener('click', () => window.print());
 $('#add-word').addEventListener('click', () => openWordModal(null));
 $('#image-all').addEventListener('click', generateMissingImages);
 
+$('#word-bank-close').addEventListener('click', closeWordBankPicker);
+$('#word-bank-done').addEventListener('click', closeWordBankPicker);
+$('#word-bank-modal').addEventListener('click', (e) => {
+  if (e.target.id === 'word-bank-modal') closeWordBankPicker();
+});
+$('#word-bank-list').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-word-bank-add]');
+  if (btn) addWordToBank(btn.dataset.wordBankAdd, btn);
+});
+$('#word-bank-manage').addEventListener('click', () => {
+  closeWordBankPicker();
+  openBankAdmin();
+});
+
+$('#quiz-bank-create').addEventListener('click', createQuizBankFlow);
+$('#quiz-bank-title').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  createQuizBankFlow();
+});
+$('#quiz-bank-list').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  const d = btn.dataset;
+  if (d.bankEdit) openBankEditor(d.bankEdit);
+  else if (d.bankRename) renameQuizBankFlow(d.bankRename);
+  else if (d.bankDel) deleteQuizBankFlow(d.bankDel);
+});
+$('#bank-editor-close').addEventListener('click', closeBankEditor);
+$('#bank-word-search').addEventListener('input', (e) => {
+  S.bankQuery = e.target.value;
+  renderBankEditor();
+});
+$('#bank-word-results').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-bank-add]');
+  if (btn) addBankWord(Number(btn.dataset.bankAdd));
+});
+$('#bank-word-list').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-bank-remove]');
+  if (btn) removeBankWord(Number(btn.dataset.bankRemove));
+});
+
 $('#ai-test').addEventListener('click', async () => {
   const btn = $('#ai-test');
   btn.disabled = true;
@@ -2409,16 +3217,49 @@ $('#modal-ai').addEventListener('click', async () => {
   }
 });
 
+$('#word-form').addEventListener('input', (e) => {
+  if (e.target.dataset.k === 'word') $('#word-error').hidden = true;
+});
+
+$('#word-form').addEventListener('click', (e) => {
+  if (!e.target.closest('#word-mic')) return;
+  e.preventDefault();
+  toggleWordSpeech();
+});
+
 $('#modal-close').addEventListener('click', closeModal);
 $('#modal-cancel').addEventListener('click', closeModal);
 $('#modal-save').addEventListener('click', saveWord);
 $('#modal').addEventListener('click', (e) => {
   if (e.target.id === 'modal') closeModal();
 });
+$('#ai-translate-close').addEventListener('click', hideTranslate);
+
+document.addEventListener('mouseup', (e) => {
+  if (e.target.closest('#ai-translate')) return;
+  setTimeout(checkSelection, 0);
+});
+
+document.addEventListener('touchend', (e) => {
+  if (e.target.closest('#ai-translate')) return;
+  setTimeout(checkSelection, 450);
+});
+
+document.addEventListener('mousedown', (e) => {
+  if (!e.target.closest('#ai-translate')) hideTranslate();
+});
+
+window.addEventListener('scroll', hideTranslate, true);
+window.addEventListener('resize', () => {
+  if ($('#ai-translate') && !$('#ai-translate').hidden) positionTranslate(translateRect);
+});
+
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (!$('#print-overlay').hidden) closePrint();
   else if (!$('#modal').hidden) closeModal();
+  else if (!$('#word-bank-modal').hidden) closeWordBankPicker();
+  else if (!$('#ai-translate').hidden) hideTranslate();
 });
 
 window.addEventListener('hashchange', () => {
